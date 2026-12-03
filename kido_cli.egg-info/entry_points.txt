@@ -1,0 +1,2 @@
+[console_scripts]
+kido = kido.cli:main
