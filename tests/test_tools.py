@@ -20,6 +20,7 @@ class TestTools(unittest.TestCase):
         self.registry = ToolRegistry(self.root)
 
     def tearDown(self):
+        self.registry.close()
         self.temp.cleanup()
 
     def test_list_directory(self):

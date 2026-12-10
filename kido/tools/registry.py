@@ -9,15 +9,27 @@ from kido.tools.search import (
     SearchFilesTool,
     SearchCodeTool
 )
+from kido.tools.permissions import PermissionManager
+from kido.tools.modification import ChangeManager, ModificationTool
+from kido.tools.repository import RepositoryIndex, ContextManager, RepoTool, GitTool
 
 
 class ToolRegistry:
 
-    def __init__(self, root=None):
+    def __init__(self, root=None, permission_prompt=None, policy=None):
 
-        self.workspace = Workspace(root)
+        self.workspace = Workspace(root, policy=policy)
+        self.policy = policy
 
         self.tools = {}
+        self.permissions = PermissionManager(permission_prompt)
+        self.changes = ChangeManager(self.workspace, self.permissions)
+        self.index = RepositoryIndex(self.workspace)
+        self.context = ContextManager(self.index)
+        from kido.agent.workflow import TaskStore, CommandRunner, DevelopmentWorkflow
+        self.tasks = TaskStore(self.workspace)
+        self.command_runner = CommandRunner(self.workspace, lambda argv: False)
+        self.workflow = DevelopmentWorkflow(self.tasks, self.command_runner)
 
         self.register(
             ListDirectoryTool(self.workspace)
@@ -34,6 +46,24 @@ class ToolRegistry:
         self.register(
             SearchCodeTool(self.workspace)
         )
+        schemas = {
+            "create_file": ("Propose creating a new file", {"path": {"type": "string"}, "content": {"type": "string"}}, "create_file"),
+            "edit_file": ("Propose precise text replacement", {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "edit_file"),
+            "apply_patch": ("Propose applying a unified diff to one file", {"path": {"type": "string"}, "patch": {"type": "string"}}, "apply_patch"),
+            "delete_file": ("Propose deleting a file; requires user approval", {"path": {"type": "string"}}, "delete_file"),
+        }
+        for name, (description, props, operation) in schemas.items():
+            self.register(ModificationTool(self.changes, name, description, props, operation))
+        params={"path":{"type":"string"},"name":{"type":"string"},"query":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"}}
+        for name in ("get_repository_map","find_symbol","get_symbol_definition","find_references","get_dependencies","get_file_context","search_repository"):
+            self.register(RepoTool(self.index,name,"Search the indexed repository",params))
+        for name in ("git_status","git_diff","git_log","git_show","git_branch"):
+            self.register(GitTool(self.workspace,name))
+        self.pipeline_proposals = None
+        if policy is not None and policy.pipeline_files == "escalate":
+            from kido.tools.escalation import ProposePipelineChangeTool
+            self.pipeline_proposals = ProposePipelineChangeTool(self.workspace)
+            self.register(self.pipeline_proposals)
 
     def register(self, tool):
 
@@ -62,7 +92,7 @@ class ToolRegistry:
             )
 
             return {
-                "success": True,
+                "success": result.get("status") not in {"rejected", "failed"} if isinstance(result, dict) else True,
                 "result": result
             }
 
@@ -72,3 +102,18 @@ class ToolRegistry:
                 "success": False,
                 "error": str(error)
             }
+
+    def close(self, purge=False):
+        self.index.close()
+        self.tasks.db.close()
+        if purge:
+            # Headless runs work in throwaway clones; drop their caches too.
+            for path in (self.index.db_path, self.tasks.db_path):
+                try: path.unlink()
+                except OSError: pass
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass

@@ -1,0 +1,168 @@
+"""Headless Kido: run the agent from code and get a structured result.
+
+    from kido.api import run_task
+    result = run_task("/path/to/clone", "Fix the CI failure", evidence=log, policy="remediation")
+    for change in result.changed_files: ...
+
+Kido never commits or pushes. The caller owns version control: it takes
+``RunResult.changed_files`` and writes them wherever they belong.
+"""
+
+import hashlib
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from kido.agent.engine import KidoAgent
+from kido.tools.guard import check_test_weakening
+from kido.tools.policy import EditPolicy
+
+STATUSES = {"completed", "no_change", "escalated", "guard_rejected", "gave_up",
+            "budget_exhausted", "cancelled", "error"}
+
+DEFAULT_HEADLESS_BUDGET = {"max_steps": 40, "max_history_turns": 6, "max_observation_length": 12000,
+                           "max_output_tokens": 4096}
+
+
+@dataclass
+class RunResult:
+    status: str
+    summary: str
+    changed_files: list = field(default_factory=list)
+    steps: int = 0
+    escalation: dict = None
+    violations: list = field(default_factory=list)
+    usage: dict = field(default_factory=dict)
+
+    def to_dict(self):
+        return asdict(self)
+
+
+def git_blob_sha(data):
+    """The SHA git (and the GitHub API) uses for a blob, so callers can detect drift."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def collect_changes(agent):
+    """Net change set since the agent was created: one entry per path, first
+    state versus what is on disk now. Edits that cancel out are dropped."""
+    root = agent.registry.workspace.root
+    first = {}
+    for entry in agent.registry.changes.journal:
+        first.setdefault(entry["path"], entry)
+    changes = []
+    for path, entry in first.items():
+        target = root / path
+        after = target.read_bytes() if target.is_file() else None
+        before = entry["before_bytes"] if entry["existed"] else None
+        if after == before:
+            continue
+        op = "delete" if after is None else "create" if before is None else "modify"
+        before_text = before.decode("utf-8", errors="replace") if before is not None else None
+        after_text = after.decode("utf-8", errors="replace") if after is not None else None
+        changes.append({
+            "path": path,
+            "op": op,
+            "diff": agent.registry.changes.unified_diff(path, before_text or "", after_text or ""),
+            "content": after_text,
+            "before_sha": git_blob_sha(before) if before is not None else None,
+            "before": before_text,
+            "after": after_text,
+        })
+    return changes
+
+
+def public_changes(changes):
+    """Drop the full before-text from a change set before it leaves the process."""
+    return [{key: value for key, value in change.items() if key not in {"before", "after"}} for change in changes]
+
+
+def resolve_policy(policy):
+    if policy is None:
+        return EditPolicy.for_mode("remediation")
+    if isinstance(policy, EditPolicy):
+        return policy
+    if isinstance(policy, str):
+        return EditPolicy.for_mode(policy)
+    return EditPolicy.from_dict(policy, default_mode="remediation")
+
+
+def finalize(agent, outcome, *, check_guard=True):
+    """Turn an engine outcome into a RunResult, applying the change-set rules."""
+    changes = collect_changes(agent)
+    proposals = agent.registry.pipeline_proposals.proposals if agent.registry.pipeline_proposals else []
+    escalation = proposals[-1] if proposals else None
+    violations = check_test_weakening(changes) if check_guard else []
+    status = outcome["status"]
+    if violations:
+        status = "guard_rejected"
+    elif status == "completed" and not changes:
+        status = "escalated" if escalation else "no_change"
+    return RunResult(status=status, summary=outcome["answer"], changed_files=public_changes(changes),
+                     steps=outcome["steps"], escalation=escalation, violations=violations,
+                     usage={"model_calls": agent.model_calls})
+
+
+def run_task(workspace, goal, *, evidence=None, policy=None, provider=None, budget=None, model=None,
+             on_event=None, cancel_event=None, history=None):
+    """Run Kido autonomously on ``workspace`` until it finishes or runs out of budget.
+
+    ``policy`` is an EditPolicy, a mode name or a dict (see ``EditPolicy.from_dict``).
+    ``cancel_event`` is a ``threading.Event`` the caller may set to stop the run.
+    ``history`` is an optional list of earlier chat messages to continue from.
+    """
+    workspace = Path(workspace)
+    resolved = resolve_policy(policy)
+    merged_budget = {**DEFAULT_HEADLESS_BUDGET, **(budget or {})}
+    agent = None
+    try:
+        agent = KidoAgent(root=workspace, provider=provider, permission_prompt=resolved.approver(), mode="agent",
+                          model=model, policy=resolved, budget=merged_budget, autonomous=True,
+                          trust_workspace=False)
+        if history:
+            agent.history = list(history)
+        if cancel_event is not None:
+            agent.cancel_event = cancel_event
+        outcome = agent.run_structured(goal, on_event, evidence=evidence, clear_cancel=False)
+        return finalize(agent, outcome)
+    except Exception as error:  # A provider or IO failure must still produce a result.
+        changes = public_changes(collect_changes(agent)) if agent else []
+        return RunResult(status="error", summary=f"{type(error).__name__}: {error}", changed_files=changes,
+                         usage={"model_calls": agent.model_calls if agent else 0})
+    finally:
+        if agent:
+            agent.close(purge=True)
+
+
+class KidoSession:
+    """A multi-turn conversation over one workspace, for interactive use.
+
+    Edits go through ``permission_prompt`` (``(operation, path, diff) -> "approve" |
+    "session" | "reject"``), so a UI can show each diff before it lands.
+    """
+
+    def __init__(self, workspace, *, permission_prompt, policy="interactive", provider=None, budget=None,
+                 model=None):
+        self.policy = resolve_policy(policy)
+        self.agent = KidoAgent(root=workspace, provider=provider, permission_prompt=permission_prompt, mode="agent",
+                               model=model, policy=self.policy, budget={**DEFAULT_HEADLESS_BUDGET, **(budget or {})},
+                               autonomous=False, trust_workspace=False)
+
+    def send(self, message, on_event=None):
+        try:
+            outcome = self.agent.run_structured(message, on_event)
+        except Exception as error:
+            return RunResult(status="error", summary=f"{type(error).__name__}: {error}",
+                             changed_files=public_changes(collect_changes(self.agent)))
+        # Interactive edits were approved by a person, so the guard only reports.
+        result = finalize(self.agent, outcome, check_guard=False)
+        result.violations = check_test_weakening(collect_changes(self.agent))
+        return result
+
+    def changes(self):
+        return public_changes(collect_changes(self.agent))
+
+    def cancel(self):
+        self.agent.cancel()
+
+    def close(self):
+        self.agent.close(purge=True)

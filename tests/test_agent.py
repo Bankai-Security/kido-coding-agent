@@ -24,6 +24,14 @@ class MockProvider:
         return next(self.responses)
 
 
+class StreamingMockProvider(MockProvider):
+    def chat(self, messages, structured=False, stream=False, on_chunk=None):
+        response=next(self.responses)
+        if stream and on_chunk:
+            for part in (response[:5],response[5:]): on_chunk(part)
+        return response
+
+
 class TestAgent(unittest.TestCase):
 
     def setUp(self):
@@ -37,7 +45,8 @@ class TestAgent(unittest.TestCase):
         )
 
     def tearDown(self):
-
+        if hasattr(self, "agent"):
+            self.agent.close()
         self.temp.cleanup()
 
     def test_direct_answer(self):
@@ -57,6 +66,32 @@ class TestAgent(unittest.TestCase):
         result = agent.run("Hello")
 
         self.assertEqual(result, "Hello!")
+
+    def test_streaming_buffers_before_parsing(self):
+        provider=StreamingMockProvider([json.dumps({"action":"final","answer":"done"})])
+        agent=KidoAgent(root=self.root,provider=provider)
+        chunks=[]
+        self.assertEqual(agent.run("go",callback=lambda e,d: chunks.append(d) if e=="model_chunk" else None),"done")
+        self.assertEqual(len(chunks),2)
+        agent.close()
+
+    def test_cancel_aborts_stream_before_action_execution(self):
+        action=json.dumps({"action":"tool","tool":"create_file","arguments":{"path":"streamed.py","content":"must-not-run"}})
+        provider=StreamingMockProvider([action])
+        agent=KidoAgent(root=self.root,provider=provider)
+        def cancel_on_first_chunk(event,data):
+            if event=="model_chunk": agent.cancel_event.set()
+        self.assertEqual(agent.run("create",callback=cancel_on_first_chunk),"Workflow cancelled.")
+        self.assertFalse((self.root/"streamed.py").exists())
+        agent.close()
+
+    def test_explore_mode_cannot_modify(self):
+        provider=MockProvider([json.dumps({"action":"tool","tool":"create_file","arguments":{"path":"x.py","content":"x"}}),json.dumps({"action":"final","answer":"denied"})])
+        agent=KidoAgent(root=self.root,provider=provider,mode="explore")
+        agent.run("create file")
+        self.assertFalse((self.root/"x.py").exists())
+        self.assertIn("cannot modify",provider.requests[1][-1]["content"])
+        agent.close()
 
     def test_tool_execution(self):
 

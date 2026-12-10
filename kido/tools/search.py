@@ -13,13 +13,14 @@ def walk_files(workspace):
             d for d in dirs
             if d not in workspace.IGNORED_DIRECTORIES
             and not (Path(root) / d).is_symlink()
+            and not workspace.is_ignored(Path(root) / d)
         ]
 
         for filename in files:
 
             path = Path(root) / filename
 
-            if not path.is_symlink():
+            if not path.is_symlink() and not workspace.is_ignored(path):
                 yield path
 
 

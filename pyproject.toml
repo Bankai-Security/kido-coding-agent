@@ -4,13 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kido-cli"
-version = "0.3.0"
+version = "0.6.0"
 description = "Local agentic coding assistant"
 requires-python = ">=3.10"
-dependencies = ["httpx", "rich"]
+dependencies = ["httpx", "rich", "prompt-toolkit>=3.0"]
+
+[project.optional-dependencies]
+server = ["starlette>=0.40", "uvicorn>=0.27"]
 
 [project.scripts]
 kido = "kido.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["kido*"]
+
+[tool.setuptools.package-data]
+kido = ["ascii-art.txt"]
