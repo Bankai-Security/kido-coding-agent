@@ -11,6 +11,11 @@ from kido.tools.guard import check_test_weakening
 from kido.tools.syntax import format_errors
 
 MAX_DIFF_CHARS = 14000
+# The review returns a verdict, issues and a five-part PR description in one JSON object. A reply
+# cut off by a small output limit is not valid JSON, so the review gets at least this many tokens.
+REVIEW_MAX_TOKENS = 4096
+RETRY_PROMPT = ("Your previous reply was not a complete, valid JSON object. Reply again with only the JSON object "
+                "described above, keeping every field brief.")
 
 REVIEW_PROMPT = """You review a code change made by an automated agent before it becomes a pull request.
 Check that the change actually addresses the goal and the evidence, is minimal, keeps behaviour
@@ -31,7 +36,8 @@ Respond with exactly one JSON object:
   }
 }
 Use "revise" only for real defects (wrong or incomplete fix, broken syntax, invented version,
-unrelated edits, weakened tests). Style preferences are not defects."""
+unrelated edits, weakened tests). Style preferences are not defects.
+Keep each PR field to a few sentences; the reply must be complete JSON."""
 
 
 def render_pr_description(pr, checks=None, review_notes=None):
@@ -82,12 +88,7 @@ class SelfReviewer:
                 + ("\n" + "\n".join(f"- test integrity: {g}" for g in guard) if guard else "\n- test integrity: ok"))
         messages = [{"role": "system", "content": REVIEW_PROMPT}, {"role": "user", "content": user}]
         try:
-            self.agent.model_calls += 1
-            raw = self.agent.provider.chat(messages, structured=True)
-            self.agent.record_usage(messages, raw)
-            data = _load(raw)
-            if not isinstance(data, dict):
-                raise ProtocolError("review is not an object")
+            data = self._ask(messages)
         except Exception as error:  # A failed review never blocks the run.
             self.review = {"verdict": "unavailable", "error": f"{type(error).__name__}: {error}"[:300]}
             return None
@@ -102,3 +103,29 @@ class SelfReviewer:
                     "summary:\n" + "\n".join(f"- {issue}" for issue in issues))
         self.pr_description = render_pr_description(data.get("pr"), checks, issues if verdict == "revise" else None)
         return None
+
+    def _ask(self, messages):
+        """One review call, retried once when the reply is not a complete JSON object."""
+        provider = self.agent.provider
+        limit = getattr(provider, "max_tokens", None)
+        raised = isinstance(limit, int) and limit < REVIEW_MAX_TOKENS
+        if raised:
+            provider.max_tokens = REVIEW_MAX_TOKENS
+        try:
+            for attempt in range(2):
+                self.agent.model_calls += 1
+                raw = provider.chat(messages, structured=True)
+                self.agent.record_usage(messages, raw)
+                try:
+                    data = _load(raw)
+                    if not isinstance(data, dict):
+                        raise ProtocolError("review is not an object")
+                    return data
+                except ProtocolError:
+                    if attempt:
+                        raise
+                    messages = [*messages, {"role": "assistant", "content": str(raw or "")[:2000]},
+                                {"role": "user", "content": RETRY_PROMPT}]
+        finally:
+            if raised:
+                provider.max_tokens = limit

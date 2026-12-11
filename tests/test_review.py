@@ -88,13 +88,44 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(len(provider.requests), 1)
 
     def test_broken_review_does_not_block(self):
-        result, _ = self.run_script([
+        result, provider = self.run_script([
             tool("edit_file", path="pom.xml", old_text="2.14.1", new_text="2.17.1"),
-            final("Bumped"), "not json at all",
+            final("Bumped"), "not json at all", "still not json",
         ])
         self.assertEqual(result.status, "completed")
         self.assertEqual(result.review["verdict"], "unavailable")
+        self.assertEqual(result.review["error"], "ProtocolError: Invalid JSON response")
         self.assertIsNone(result.pr_description)
+        self.assertIn("not a complete, valid JSON object", provider.requests[-1][-1]["content"])
+
+    def test_truncated_review_is_retried_once(self):
+        cut_off = review("approve")[:120]  # what a reply stopped by the output limit looks like
+        result, provider = self.run_script([
+            tool("edit_file", path="pom.xml", old_text="2.14.1", new_text="2.17.1"),
+            final("Bumped"), cut_off, review("approve"),
+        ])
+        self.assertEqual(result.review["verdict"], "approve")
+        self.assertIn("## Upgrade log4j-core to 2.17.1", result.pr_description)
+        retry = provider.requests[-1]
+        self.assertEqual(retry[-2], {"role": "assistant", "content": cut_off})
+
+    def test_review_gets_a_larger_output_limit_and_the_budget_reaches_the_provider(self):
+        class LimitedProvider(ScriptedProvider):
+            max_tokens = 1024  # the config default `kido serve` builds providers with
+
+            def chat(self, messages, structured=False):
+                self.limits = getattr(self, "limits", []) + [self.max_tokens]
+                return super().chat(messages, structured)
+
+        provider = LimitedProvider([
+            tool("edit_file", path="pom.xml", old_text="2.14.1", new_text="2.17.1"),
+            final("Bumped"), review("approve"),
+        ])
+        result = run_task(self.root, "Fix log4j", provider=provider, lookup_client=False,
+                          budget={"max_output_tokens": 2048})
+        self.assertEqual(result.review["verdict"], "approve")
+        self.assertEqual(provider.limits, [2048, 2048, 4096])  # two agent steps, then the review
+        self.assertEqual(provider.max_tokens, 2048)
 
 
 if __name__ == "__main__":

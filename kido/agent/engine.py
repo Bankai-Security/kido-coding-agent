@@ -37,6 +37,10 @@ class KidoAgent:
         self.budget.update({key: int(value) for key, value in (budget or {}).items() if key in BUDGET_KEYS and value is not None})
         if budget and budget.get("max_output_tokens"):
             config["max_output_tokens"] = int(budget["max_output_tokens"])
+            # `kido serve` builds the provider before the run's budget is known; without this the
+            # provider kept the config default (1024 tokens) and long replies were cut off.
+            if provider is not None and hasattr(provider, "max_tokens"):
+                provider.max_tokens = int(budget["max_output_tokens"])
         self.provider = provider or build_provider(config, model)
         if model and hasattr(self.provider, "model"):
             self.provider.model = model
