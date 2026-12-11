@@ -14,6 +14,11 @@ MAX_DIFF_CHARS = 14000
 # The review returns a verdict, issues and a five-part PR description in one JSON object. A reply
 # cut off by a small output limit is not valid JSON, so the review gets at least this many tokens.
 REVIEW_MAX_TOKENS = 4096
+# A revision round resends the whole conversation on every step, and late steps carry the most
+# history. Only send the agent back when the token budget can pay for about this many such steps;
+# otherwise a run that already has a working fix would end as budget_exhausted and lose it.
+REVISION_STEPS = 6
+LATE_STEP_FACTOR = 1.5
 RETRY_PROMPT = ("Your previous reply was not a complete, valid JSON object. Reply again with only the JSON object "
                 "described above, keeping every field brief.")
 
@@ -98,11 +103,26 @@ class SelfReviewer:
             verdict, issues = "revise", issues + failing + guard
         self.review = {"verdict": verdict, "issues": issues, "revisions": self.revisions}
         if verdict == "revise" and issues and self.revisions < self.max_revisions:
-            self.revisions += 1
-            return ("Self-review found problems with your change. Fix them, then finish again with an updated "
-                    "summary:\n" + "\n".join(f"- {issue}" for issue in issues))
+            steps_left = self._affordable_steps()
+            if steps_left is not None and steps_left < REVISION_STEPS:
+                # Keep the change the agent finished; the open issues go to the human reviewer instead.
+                self.review["revision_skipped"] = "token budget"
+            else:
+                self.revisions += 1
+                limit = f" You have budget for about {steps_left} more steps, so fix only the listed problems." if steps_left is not None else ""
+                return ("Self-review found problems with your change. Fix them, then finish again with an updated "
+                        f"summary.{limit}\n" + "\n".join(f"- {issue}" for issue in issues))
         self.pr_description = render_pr_description(data.get("pr"), checks, issues if verdict == "revise" else None)
         return None
+
+    def _affordable_steps(self):
+        """How many more agent steps the token budget covers, or None when there is no token budget."""
+        agent = self.agent
+        budget = getattr(agent, "budget", {}).get("max_total_tokens")
+        if not budget or not agent.model_calls:
+            return None
+        per_step = agent.total_tokens() / agent.model_calls * LATE_STEP_FACTOR
+        return max(0, int((budget - agent.total_tokens()) // max(per_step, 1)))
 
     def _ask(self, messages):
         """One review call, retried once when the reply is not a complete JSON object."""

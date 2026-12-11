@@ -128,5 +128,43 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(provider.max_tokens, 2048)
 
 
+class RevisionBudgetTests(unittest.TestCase):
+    """The reviewer only sends the agent back when the token budget can pay for the extra round."""
+
+    class Agent:
+        def __init__(self, used, calls, budget, reply):
+            self.used, self.model_calls, self.budget = used, calls, {"max_total_tokens": budget}
+            self.provider = ScriptedProvider([reply])
+
+        def total_tokens(self):
+            return self.used
+
+        def record_usage(self, messages, raw):
+            self.used += 1000
+
+    def review(self, used, budget):
+        from kido.agent.review import SelfReviewer
+        agent = self.Agent(used, 25, budget, review("revise", ["Also bump the jake range"]))
+        change = {"path": "package.json", "diff": "-  \"ejs\": \"3.1.6\"\n+  \"ejs\": \"3.1.7\""}
+        reviewer = SelfReviewer(agent, "Fix ejs", collect_changes=lambda _agent: [change],
+                                syntax_checks=lambda changes: [{"path": "package.json", "ok": True}])
+        return reviewer, reviewer("Bumped ejs")
+
+    def test_revises_when_the_budget_covers_another_round(self):
+        # 25 calls averaging ~10.6k tokens: a late step costs ~16k, and 134k is left.
+        reviewer, feedback = self.review(used=265_000, budget=400_000)
+        self.assertIn("Also bump the jake range", feedback)
+        self.assertIn("budget for about 8 more steps", feedback)
+        self.assertEqual(reviewer.revisions, 1)
+
+    def test_keeps_the_finished_fix_when_the_budget_cannot_cover_a_round(self):
+        reviewer, feedback = self.review(used=330_000, budget=400_000)
+        self.assertIsNone(feedback)
+        self.assertEqual(reviewer.revisions, 0)
+        self.assertEqual(reviewer.review, {"verdict": "revise", "issues": ["Also bump the jake range"], "revisions": 0,
+                                           "revision_skipped": "token budget"})
+        self.assertIn("**Open review notes**\n\n- Also bump the jake range", reviewer.pr_description)
+
+
 if __name__ == "__main__":
     unittest.main()
