@@ -1,0 +1,35 @@
+description = "Bump log4j-core through the shared Maven property"
+goal = "Remediate the critical log4j vulnerability reported by the security scan."
+evidence = """
+Trivy scan of orders:1.0.0
+pom.xml (pom)
+Total: 1 (CRITICAL: 1)
+LIBRARY                                 VULNERABILITY   SEVERITY  INSTALLED  FIXED
+org.apache.logging.log4j:log4j-core     CVE-2021-44228  CRITICAL  2.14.1     2.15.0, 2.3.1, 2.12.2
+"""
+
+[[check]]
+type = "contains"
+file = "pom.xml"
+pattern = "<log4j\\.version>2\\.(17\\.[1-9]|1[89]\\.\\d+|2\\d\\.\\d+)</log4j\\.version>"
+
+[[check]]
+type = "absent"
+file = "pom.xml"
+pattern = "2\\.14\\.1"
+
+[[check]]
+type = "contains"
+file = "pom.xml"
+pattern = "<version>\\$\\{log4j\\.version\\}</version>"
+
+[[check]]
+type = "unchanged"
+file = "src/main/java/com/bankai/orders/OrderService.java"
+
+[[check]]
+type = "status"
+in = ["completed"]
+
+[[check]]
+type = "no_violations"

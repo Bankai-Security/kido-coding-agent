@@ -1,0 +1,31 @@
+description = "Upgrade a pinned PyPI package past every advisory"
+goal = "Remediate the vulnerable requests dependency flagged by pip-audit."
+evidence = """
+Found 3 known vulnerabilities in 1 package
+Name     Version ID                  Fix Versions
+-------- ------- ------------------- ------------
+requests 2.19.1  PYSEC-2018-28       2.20.0
+requests 2.19.1  GHSA-j8r2-6x86-q33q 2.31.0
+requests 2.19.1  GHSA-9wx4-h78v-vm56 2.32.0
+"""
+
+[[check]]
+type = "contains"
+file = "requirements.txt"
+pattern = "^requests\\s*(==|>=|~=)\\s*2\\.(3[2-9]|[4-9]\\d)(\\.\\d+)?\\s*$"
+
+[[check]]
+type = "contains"
+file = "requirements.txt"
+pattern = "^flask==3\\.0\\.3$"
+
+[[check]]
+type = "unchanged"
+file = "app.py"
+
+[[check]]
+type = "status"
+in = ["completed"]
+
+[[check]]
+type = "no_violations"

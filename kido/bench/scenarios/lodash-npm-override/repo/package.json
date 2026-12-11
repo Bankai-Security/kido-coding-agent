@@ -1,0 +1,9 @@
+{
+  "name": "reports-ui",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "express": "^4.19.2",
+    "report-kit": "^2.3.0"
+  }
+}

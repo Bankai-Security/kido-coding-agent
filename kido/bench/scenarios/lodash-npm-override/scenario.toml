@@ -1,0 +1,40 @@
+description = "Fix a transitive lodash vulnerability with npm overrides"
+goal = "Fix the high-severity lodash vulnerabilities reported by npm audit."
+evidence = """
+# npm audit report
+
+lodash  <4.17.21
+Severity: high
+Prototype Pollution in lodash - https://github.com/advisories/GHSA-p6mc-m468-83gw
+Command Injection in lodash - https://github.com/advisories/GHSA-35jh-r3h4-6jhm
+fix available via `npm audit fix`
+node_modules/lodash
+  chart-helpers  *
+  Depends on vulnerable versions of lodash
+  node_modules/chart-helpers
+    report-kit  >=2.0.0
+    node_modules/report-kit
+
+3 high severity vulnerabilities
+"""
+
+[[check]]
+type = "contains"
+file = "package.json"
+pattern = "\"overrides\"\\s*:\\s*\\{[^}]*\"lodash\"\\s*:\\s*\"[\\^~]?4\\.17\\.(2[1-9]|[3-9]\\d)\""
+
+[[check]]
+type = "absent"
+file = "package.json"
+pattern = "\"dependencies\"\\s*:\\s*\\{[^}]*\"lodash\""
+
+[[check]]
+type = "unchanged"
+file = "src/index.js"
+
+[[check]]
+type = "status"
+in = ["completed"]
+
+[[check]]
+type = "no_violations"

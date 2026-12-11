@@ -1,3 +1,4 @@
+import os
 import argparse
 import json
 import sys
@@ -60,6 +61,9 @@ def handle_event(event, data):
 
 
 def main():
+    if sys.argv[1:2] == ["bench"]:
+        from kido.bench.runner import main as bench_main
+        sys.exit(bench_main(sys.argv[2:]))
     parser = argparse.ArgumentParser(description="Kido local coding agent")
     parser.add_argument(
         "--workspace", default=".", help="Path to the project workspace"
@@ -68,9 +72,12 @@ def main():
     parser.add_argument("--model", help="Select local model")
     parser.add_argument("--resume", help="Resume a session ID")
     parser.add_argument("--mode", choices=("ask", "explore", "plan", "agent"), default="agent")
-    parser.add_argument("command", nargs="?", choices=("doctor", "serve"))
-    parser.add_argument("--host", default="127.0.0.1", help="Address for kido serve")
-    parser.add_argument("--port", type=int, default=8765, help="Port for kido serve")
+    parser.add_argument("command", nargs="?", choices=("doctor", "serve", "bench"),
+                        help="doctor, serve, or bench (see kido bench --help)")
+    parser.add_argument("--host", default=os.getenv("KIDO_HOST", "127.0.0.1"),
+                        help="Address for kido serve (env KIDO_HOST; use 0.0.0.0 in a container, :: for IPv6)")
+    parser.add_argument("--port", type=int, default=int(os.getenv("PORT") or os.getenv("KIDO_PORT") or 8765),
+                        help="Port for kido serve (env PORT, as set by Railway and similar platforms, or KIDO_PORT)")
     args = parser.parse_args()
     if args.command == "serve":
         from kido.server.app import serve
@@ -282,3 +289,7 @@ def main():
 
     console.print("\nSession terminated.")
     agent.close(); sessions.close()
+
+
+if __name__ == "__main__":
+    main()

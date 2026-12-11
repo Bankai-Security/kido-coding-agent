@@ -24,6 +24,8 @@
 
 - [Overview](#overview)
 - [Core Capabilities](#core-capabilities)
+- [Language Support](#language-support)
+- [Fix Quality](#fix-quality)
 - [Token Efficiency](#token-efficiency)
 - [Architecture](#architecture)
 - [Technology Stack](#technology-stack)
@@ -33,6 +35,7 @@
 - [Headless API](#headless-api)
 - [Service API (`kido serve`)](#service-api-kido-serve)
 - [Security Model](#security-model)
+- [Benchmarks](#benchmarks)
 - [Testing and CI](#testing-and-ci)
 - [Project Status](#project-status)
 - [Contributing](#contributing)
@@ -130,6 +133,51 @@ command run still requires approval.
 
 ---
 
+## Language Support
+
+Kido edits any text file. These layers understand specific ecosystems:
+
+| Ecosystem | Manifests | Lockfiles and graphs | Version lookups | Build and test logs | Test guard |
+| --- | --- | --- | --- | --- | --- |
+| Java, Kotlin, Scala | `pom.xml`, Gradle, `libs.versions.toml`, `build.sbt` | `dependency:tree`, `gradle dependencies`, `gradle.lockfile`, published POMs | Maven Central | Maven, Gradle, javac, kotlinc, sbt, JUnit XML | JUnit, Kotest, ScalaTest, build-level skips |
+| JavaScript, TypeScript | `package.json` | `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml` | npm | npm, tsc, Jest, ESLint | Jest/Mocha/Vitest skips, no-op test scripts |
+| Python | `requirements*.txt`, `pyproject.toml`, `Pipfile` | `poetry.lock`, `uv.lock`, `Pipfile.lock` | PyPI | pytest, mypy, ruff/flake8 | pytest/unittest skips, deselection |
+| Go | `go.mod` | `go mod graph`, `go.mod` indirect | Go proxy | go build/test, golangci-lint | `t.Skip`, `-run '^$'` |
+| Rust | `Cargo.toml` | `Cargo.lock` | crates.io | cargo, rustc | `#[ignore]`, `--no-run` |
+| C#, F#, VB | `.csproj`/`.fsproj`/`.vbproj`, `Directory.Packages.props`, `packages.config` | `packages.lock.json` | NuGet | dotnet/MSBuild, NuGet, TRX | xUnit/NUnit/MSTest skips, `--filter` exclusions |
+| Ruby | `Gemfile` | `Gemfile.lock` | RubyGems | RSpec, Minitest, Bundler | `xit`, `skip`, `pending` |
+| PHP | `composer.json` | `composer.lock` | Packagist | PHPUnit, PHP errors, Composer | `markTestSkipped`, excluded groups |
+| Swift | `Package.swift` | `Package.resolved` | advisories only | swift build, XCTest, swift-testing | `XCTSkip`, `.disabled` |
+| Dart, Flutter | `pubspec.yaml` | `pubspec.lock` | pub.dev | dart/flutter analyze and test | `skip:` |
+| Elixir | `mix.exs` | `mix.lock` | Hex | mix compile, ExUnit | `@tag :skip`, `--exclude` |
+| C, C++ | `conanfile.txt`, `vcpkg.json` | — | — | gcc/clang, CMake, linker | GoogleTest `DISABLED_`, `GTEST_SKIP`, `ctest -E` |
+
+Syntax checks parse XML (including MSBuild, `.nuspec`, `.plist`), JSON (including `composer.lock` and
+`Package.resolved`), TOML (including `Cargo.lock`, `uv.lock`, `Pipfile`) and Python. Brackets and strings are
+checked for C-family languages, Rust (lifetimes and raw strings), Swift, Dart, PHP, Go, Kotlin, Scala,
+Groovy and JSON-with-comments files. Symbol search covers Python, the JVM languages, C#, Go, Rust, Ruby,
+PHP, Swift, Dart, Elixir, C and C++. Paths in CI logs are mapped back onto the files in the workspace.
+
+Kido cannot run package managers, so it never rewrites lockfile hashes. When a fix needs a regenerated
+lockfile, `explain_dependency` says which command to run, and Kido names it in its summary.
+
+---
+
+## Fix Quality
+
+Every run goes through the same checks, so fewer broken or invented fixes reach Jenkins:
+
+| Capability | What it does |
+| --- | --- |
+| **Syntax check after edits** | `pom.xml` and other XML, JSON, TOML and Python are parsed after each edit. An edit that breaks a file that used to parse is refused, and nothing is written. Java, Kotlin, JS/TS, Groovy, Go, C# and YAML get bracket, string and indentation checks, and problems come back as `syntax_warnings` for the next step. Proposed Jenkinsfiles must contain a `pipeline` or `node` block with `stages`. A run that ends with a broken hard-format file is `guard_rejected`. |
+| **Build-log analyzer** | Maven, Gradle, javac, kotlinc, tsc, npm, Jest, pytest, Go and Docker output, and JUnit XML reports, are reduced to `{kind, file, line, test, message}`. Long evidence is replaced by this digest plus the last lines of the log. `analyze_build_log` digests a log or report directory inside the workspace. |
+| **Vulnerability and version lookups** | `lookup_vulnerability` queries OSV.dev for advisories, affected ranges and fixed versions, and recommends the lowest published release that clears every advisory. `lookup_package_versions` lists real releases from Maven Central, npm, PyPI or the Go proxy. Kido is told never to use a version it has not looked up. |
+| **Transitive dependencies** | `explain_dependency` shows how a package enters the build, from `package-lock.json`, `yarn.lock`, `poetry.lock`, `mvn dependency:tree` output, or a bounded walk of published POMs (labelled approximate). It advises the right override: npm `overrides`, yarn `resolutions`, or Maven `dependencyManagement`. |
+| **Self-review and PR text** | After the agent finishes, one review call sees the goal, the evidence digest, the diff and the automatic checks. It can send the agent back once with concrete issues. It then writes a PR description (root cause, changes, risk, testing) returned as `RunResult.pr_description`. |
+| **Native tool calling** | Providers that support function calling get tools through the API's `tools` field and can run several independent calls in one step. Kido falls back to the JSON text protocol automatically when a model or endpoint refuses tools. |
+
+---
+
 ## Token Efficiency
 
 Each step resends the whole conversation, so Kido keeps that conversation small:
@@ -140,6 +188,8 @@ Each step resends the whole conversation, so Kido keeps that conversation small:
 | **Compact tool catalog** | Tools are listed one line each instead of as pretty-printed JSON schemas. This is about 70% smaller for the full tool set. |
 | **Plain-text observations** | File bodies and diffs are passed raw, not JSON-escaped. Oversized output is cut with a hint on how to narrow the request. |
 | **History compaction** | When the conversation passes `history_char_budget`, older tool outputs are replaced with one-line summaries in a single pass. Between passes the start of the conversation stays the same, so provider prompt caching keeps working. |
+| **Evidence digests** | CI logs are replaced by a structured error list and the log's tail, often a small fraction of the raw size. |
+| **Native tool calling** | Tool schemas travel in the API field rather than the prompt, and independent calls share one step. |
 | **Targeted reads and edits** | Line-range reads, filtered dependency and search queries, and multi-replacement edits mean fewer and smaller round trips. |
 | **Budgets and accounting** | Real token usage is recorded from the provider, or estimated when the provider reports none. `max_total_tokens` stops a run that reaches its cap. |
 
@@ -221,12 +271,16 @@ flowchart LR
 │   ├── paths.py                Local state locations (KIDO_STATE_DIR)
 │   ├── sessions.py             Persistent conversation store
 │   ├── agent/
-│   │   ├── engine.py           KidoAgent tool loop
+│   │   ├── engine.py           KidoAgent tool loop (native tool calling or JSON protocol)
+│   │   ├── context.py          Repository brief, tool catalog, observations, compaction
+│   │   ├── review.py           Self-review and PR description
 │   │   ├── protocol.py         JSON action protocol
 │   │   └── workflow.py         Task store, command runner, validation coordinator
 │   ├── providers/              Ollama and OpenAI-compatible providers
+│   ├── bench/                  kido bench: runner and scenarios
 │   ├── server/                 kido serve: HTTP/SSE app and run manager
-│   └── tools/                  Workspace, filesystem, search, repository, modification,
+│   └── tools/                  Workspace, filesystem, search, repository, project, ecosystems,
+│                               modification, syntax, build logs, lookups, lockfiles, transitive dependencies,
 │                               permissions, policy, guard, pipeline escalation
 ├── tests/                      Offline unit and service tests
 ├── assets/                     Brand assets
@@ -304,6 +358,8 @@ endpoint, model or API key.
 | `max_total_tokens` | `0` (no cap) | Total prompt and completion tokens per run (headless default: 400000) |
 | `max_protocol_errors` | `2` | Consecutive malformed model replies before giving up (headless default: 3) |
 | `context_budget` | `6000` | Characters of retrieved code excerpts added to a request (headless default: 3000) |
+| `lookups` | `true` | Enable OSV and package-registry lookups (see [Security Model](#security-model)) |
+| `tool_calling` | `auto` | `auto` (native for `openai`/`openrouter`, JSON otherwise), `native` or `json` |
 | `session_persistence` | `true` | Store conversations locally |
 
 | Environment variable | Purpose |
@@ -312,6 +368,9 @@ endpoint, model or API key.
 | `KIDO_STATE_DIR` | Move all local state (index, tasks, sessions) into one directory |
 | `KIDO_SERVICE_TOKEN` | Bearer token required by `kido serve` (at least 16 characters) |
 | `KIDO_MAX_RUNS` | Maximum concurrent service runs (default `4`) |
+| `KIDO_LOOKUPS` | Set to `0` to disable OSV and registry lookups |
+| `PORT` / `KIDO_PORT` | Port for `kido serve` (Railway and similar platforms set `PORT`) |
+| `KIDO_HOST` | Address for `kido serve` (`0.0.0.0` in the container image; `::` for IPv6 private networks) |
 
 ---
 
@@ -326,6 +385,7 @@ result = run_task(
     evidence=ci_log,            # untrusted CI, deployment or verification output
     policy="remediation",       # or "interactive", "pipeline", or a policy dict
     budget={"max_steps": 40},
+    self_review=True,           # one review pass and a PR description
 )
 
 result.status          # completed | no_change | escalated | guard_rejected | gave_up | budget_exhausted | cancelled | error
@@ -333,6 +393,9 @@ result.changed_files   # [{path, op, diff, content, before_sha}]
 result.escalation      # proposed CI pipeline change, if any
 result.violations      # test-integrity guard findings
 result.usage           # model_calls, prompt_tokens, completion_tokens, total_tokens, estimated
+result.checks          # per-file syntax results: [{path, ok, kind, errors, hard}]
+result.review          # {verdict: approve | revise | unavailable, issues, revisions}
+result.pr_description  # markdown PR body, when the review succeeded
 ```
 
 `KidoSession` provides the multi-turn equivalent for interactive interfaces. It routes each edit
@@ -352,7 +415,7 @@ Every endpoint except health requires `Authorization: Bearer <token>`.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/v1/health` | Liveness |
-| `POST` | `/v1/runs` | Start a run: `{mode, repo: {clone_url, ref, sha, token}, goal, evidence, policy, budget, model}` |
+| `POST` | `/v1/runs` | Start a run: `{mode, repo: {clone_url, ref, sha, token}, goal, evidence, policy, budget, model, self_review}` |
 | `GET` | `/v1/runs/{id}` | Status and pending approvals |
 | `GET` | `/v1/runs/{id}/events` | Server-sent events. Resume with `after` or `Last-Event-ID` |
 | `GET` | `/v1/runs/{id}/result` | Result and net changed files |
@@ -368,10 +431,44 @@ A container image is available through the included `Dockerfile`:
 
 ```bash
 docker build -t kido .
-docker run -e KIDO_SERVICE_TOKEN=... -e KIDO_PROVIDER=openrouter \
-  -e KIDO_ENDPOINT=https://openrouter.ai/api/v1 -e KIDO_MODEL=... -e KIDO_API_KEY=... \
-  -p 8765:8765 kido
+docker run -e KIDO_SERVICE_TOKEN=... -e KIDO_PROVIDER=openrouter -e KIDO_MODEL=... -e KIDO_API_KEY=... \
+  -e PORT=8765 -p 8765:8765 kido
 ```
+
+The service checks its configuration at startup and exits with a clear message if the API key or model
+is missing, or if a hosted provider points at a local endpoint. It logs the provider, model and endpoint,
+never the key.
+
+### Deploying to Railway (staging)
+
+The repository includes `railway.toml`: Railway builds the `Dockerfile`, waits for `/v1/health` before
+routing traffic, and restarts the service if it crashes. The service listens on the `PORT` Railway assigns.
+
+1. Create a Railway project, add a service from the GitHub repository, and create a `staging` environment.
+2. In the service's **Variables**, set:
+
+   | Variable | Value |
+   | --- | --- |
+   | `KIDO_SERVICE_TOKEN` | A long random secret (at least 32 characters). Bankai sends it as `Authorization: Bearer …` |
+   | `KIDO_PROVIDER` | `openrouter` (the endpoint `https://openrouter.ai/api/v1` is then filled in) |
+   | `KIDO_MODEL` | An OpenRouter model ID that supports tool calling, for example `deepseek/deepseek-chat` |
+   | `KIDO_API_KEY` | A dedicated staging OpenRouter key with a credit limit |
+   | `KIDO_MAX_RUNS` | Optional; concurrent runs (default `4`). Each run holds a clone and a model stream |
+
+3. Networking:
+   - If Bankai's backend also runs on Railway, keep the service private and call it at
+     `http://<service>.railway.internal:<PORT>`. Set `KIDO_HOST=::` so it listens on Railway's private
+     IPv6 network.
+   - Otherwise, generate a Railway domain and allow only Bankai to call it. The bearer token is the
+     only gate, so keep it secret and rotate it if it leaks.
+4. Optional persistence: attach a volume at `/var/lib/kido` so finished results survive a redeploy.
+   Railway mounts volumes as root, so also set `RAILWAY_RUN_UID=0`. Without that, Kido logs a warning
+   and keeps state in a temporary directory instead.
+5. Point Bankai at the service: its URL plus the same `KIDO_SERVICE_TOKEN`.
+
+Runs that are in progress when Railway redeploys or restarts the service are lost, and Bankai should
+start them again. Finished results are kept for 24 hours. OpenRouter's activity page lists Kido's calls
+under the app name "Kido".
 
 ---
 
@@ -393,8 +490,45 @@ docker run -e KIDO_SERVICE_TOKEN=... -e KIDO_PROVIDER=openrouter \
   - Requests fetch an exact commit, and each clone is deleted when its run ends.
   - The service never executes repository code and never pushes.
   - Deploy it only behind a trusted backend, never on the open internet.
+- **Network lookups:** when `lookups` is on, package names, versions and advisory IDs are sent to
+  `api.osv.dev`, `repo1.maven.org`, `registry.npmjs.org`, `pypi.org`, `proxy.golang.org`, `crates.io`,
+  `rubygems.org`, `repo.packagist.org`, `api.nuget.org`, `pub.dev` and `hex.pm`. No other host is
+  contacted, and no source code is sent. Responses are cached for 24 hours. Turn it
+  off with `KIDO_LOOKUPS=0`.
 - **Limits:** Kido does not promise complete secret detection or safe execution of arbitrary
   build scripts. Review diffs and commands before approving them.
+
+---
+
+## Benchmarks
+
+`kido bench` runs Kido against twelve fixed scenarios across seven languages and scores the result with deterministic checks:
+
+```bash
+kido bench --list
+kido bench --self-test                       # no model: originals fail, references pass
+kido bench --model <model> --repeat 3 --json bench.json
+kido bench --scenario log4j-maven-property --tool-calling native
+```
+
+| Scenario | Tests |
+| --- | --- |
+| `log4j-maven-property` | Bump through a shared Maven property to a version that clears every advisory |
+| `lodash-npm-override` | Fix a transitive npm dependency with `overrides` |
+| `requests-pip-pin` | Upgrade a pinned PyPI package past every advisory |
+| `sqli-prepared-statement` | Replace string-built SQL with a `PreparedStatement` |
+| `cmdi-node-execfile` | Replace shell `exec` with `execFile` and an argument list |
+| `ci-test-failure-code-fix` | Fix the code after a failing test, without touching the test |
+| `jenkinsfile-escalation` | Propose, not write, a Jenkinsfile fix under the remediation policy |
+| `dockerfile-port-mismatch` | Align a container's port with the application after failed verification |
+| `nuget-csproj-bump` | Upgrade a vulnerable NuGet package in a C# project |
+| `php-sqli-pdo` | Replace an interpolated PDO query with a prepared statement |
+| `gradle-version-catalog` | Bump Jackson through a Gradle version catalog in a Kotlin project |
+| `rust-ci-code-fix` | Fix Rust code after a failing test, without ignoring the test |
+
+OSV and registry answers come from per-scenario fixtures, so runs are repeatable; pass
+`--live-lookups` to query the real services. The report shows pass or fail per check, status,
+steps, tokens and time, plus the pass rate and median token use.
 
 ---
 

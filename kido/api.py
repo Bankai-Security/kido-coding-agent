@@ -13,7 +13,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from kido.agent.engine import KidoAgent
+from kido.agent.review import SelfReviewer
 from kido.tools.guard import check_test_weakening
+from kido.tools.syntax import check_syntax, format_errors
 from kido.tools.policy import EditPolicy
 
 STATUSES = {"completed", "no_change", "escalated", "guard_rejected", "gave_up",
@@ -35,6 +37,9 @@ class RunResult:
     escalation: dict = None
     violations: list = field(default_factory=list)
     usage: dict = field(default_factory=dict)
+    checks: list = field(default_factory=list)
+    review: dict = None
+    pr_description: str = None
 
     def to_dict(self):
         return asdict(self)
@@ -79,6 +84,17 @@ def public_changes(changes):
     return [{key: value for key, value in change.items() if key not in {"before", "after"}} for change in changes]
 
 
+def syntax_checks(changes):
+    checks = []
+    for change in changes:
+        if change["after"] is None:
+            continue
+        result = check_syntax(change["path"], change["after"])
+        if result["kind"]:
+            checks.append({"path": change["path"], **result})
+    return checks
+
+
 def resolve_policy(policy):
     if policy is None:
         return EditPolicy.for_mode("remediation")
@@ -95,6 +111,9 @@ def finalize(agent, outcome, *, check_guard=True):
     proposals = agent.registry.pipeline_proposals.proposals if agent.registry.pipeline_proposals else []
     escalation = proposals[-1] if proposals else None
     violations = check_test_weakening(changes) if check_guard else []
+    checks = syntax_checks(changes)
+    if check_guard:
+        violations += [f"{c['path']}: invalid {c['kind']} ({format_errors(c)})" for c in checks if not c["ok"] and c["hard"]]
     status = outcome["status"]
     if violations:
         status = "guard_rejected"
@@ -102,16 +121,19 @@ def finalize(agent, outcome, *, check_guard=True):
         status = "escalated" if escalation else "no_change"
     return RunResult(status=status, summary=outcome["answer"], changed_files=public_changes(changes),
                      steps=outcome["steps"], escalation=escalation, violations=violations,
-                     usage=agent.usage_report())
+                     usage=agent.usage_report(), checks=checks)
 
 
 def run_task(workspace, goal, *, evidence=None, policy=None, provider=None, budget=None, model=None,
-             on_event=None, cancel_event=None, history=None):
+             on_event=None, cancel_event=None, history=None, self_review=True, lookup_client=None,
+             tool_calling=None):
     """Run Kido autonomously on ``workspace`` until it finishes or runs out of budget.
 
     ``policy`` is an EditPolicy, a mode name or a dict (see ``EditPolicy.from_dict``).
     ``cancel_event`` is a ``threading.Event`` the caller may set to stop the run.
     ``history`` is an optional list of earlier chat messages to continue from.
+    ``self_review`` adds one review pass over the final diff (and a PR description).
+    ``lookup_client`` overrides the OSV/registry client (for example an offline fixture client).
     """
     workspace = Path(workspace)
     resolved = resolve_policy(policy)
@@ -120,14 +142,22 @@ def run_task(workspace, goal, *, evidence=None, policy=None, provider=None, budg
     try:
         agent = KidoAgent(root=workspace, provider=provider, permission_prompt=resolved.approver(), mode="agent",
                           model=model, policy=resolved, budget=merged_budget, autonomous=True,
-                          trust_workspace=False)
+                          trust_workspace=False, lookup_client=lookup_client, tool_calling=tool_calling)
         if history:
             agent.history = list(history)
         if cancel_event is not None:
             agent.cancel_event = cancel_event
+        reviewer = SelfReviewer(agent, goal, evidence, collect_changes=collect_changes,
+                                syntax_checks=syntax_checks) if self_review else None
         outcome = agent.run_structured(goal, on_event, evidence=evidence, clear_cancel=False,
-                                       include_brief=not history)
-        return finalize(agent, outcome)
+                                       include_brief=not history, review_hook=reviewer)
+        result = finalize(agent, outcome)
+        if reviewer is not None:
+            result.review, result.pr_description = reviewer.review, reviewer.pr_description
+            result.usage = agent.usage_report()
+            if reviewer.review and on_event:
+                on_event("review", reviewer.review)
+        return result
     except Exception as error:  # A provider or IO failure must still produce a result.
         changes = public_changes(collect_changes(agent)) if agent else []
         return RunResult(status="error", summary=f"{type(error).__name__}: {error}", changed_files=changes,

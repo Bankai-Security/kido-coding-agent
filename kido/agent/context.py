@@ -88,11 +88,11 @@ def compact_history(messages, observation_index, budget, keep_recent=3):
     positions = sorted(observation_index)
     dropped = []
     for position in positions[:-keep_recent] if keep_recent else positions:
-        content = messages[position]["content"]
+        content = messages[position]["content"] or ""
         if content.startswith(ELIDED_PREFIX):
             continue
         tool, signature, summary = observation_index[position]
-        messages[position] = {"role": "user", "content": (
+        messages[position] = {**messages[position], "content": (
             f"{ELIDED_PREFIX}: {summary} ({len(content)} chars). Call the tool again if you still need it.")}
         dropped.append(signature)
     return dropped
@@ -150,7 +150,7 @@ def build_repo_brief(workspace, index, goal="", evidence="", budget=4000):
 
     terms = _relevant_terms(goal, evidence)
     deps = project_dependencies(workspace, limit=400)
-    lines = []
+    lines, any_relevant = [], False
     for manifest in deps["manifests"]:
         chosen = [d for d in manifest["dependencies"]
                   if terms & set(re.split(r"[:./_-]", (d.get("name") or "").lower()))]
@@ -158,12 +158,18 @@ def build_repo_brief(workspace, index, goal="", evidence="", budget=4000):
         label = f"{manifest['manifest']} ({manifest['ecosystem']}, {len(manifest['dependencies'])} deps"
         label += "".join(f", {k} {v}" for k, v in extra.items()) + ")"
         lines.append(label)
+        any_relevant = any_relevant or bool(chosen)
         for dep in (chosen or manifest["dependencies"][:8])[:12]:
             where = f" L{dep['line']}" if dep.get("line") else ""
             prop = f" via ${{{dep['version_property']}}} L{dep.get('property_line')}" if dep.get("version_property") else ""
             lines.append(f"  {dep['name']} {dep.get('version') or ''} [{dep.get('scope')}]{where}{prop}".rstrip())
     if lines:
         sections.append("Dependencies (task-relevant first; list_project_dependencies for more):\n" + "\n".join(lines))
+        if terms and not any_relevant and re.search(r"CVE-|GHSA-|vulnerab|upgrade|bump", f"{goal} {evidence}", re.I):
+            sections.append("No task-relevant dependency is declared directly; it may be transitive. "
+                            "Use explain_dependency to find what pulls it in.")
+        sections.append("Before choosing a version, confirm it with lookup_vulnerability / lookup_package_versions "
+                        "when those tools are available.")
 
     brief = "\n\n".join(sections)
     if len(brief) > budget:

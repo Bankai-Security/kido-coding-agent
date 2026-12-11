@@ -5,6 +5,10 @@ class StreamCancelled(Exception):
     """Raised by a consumer to close an active streamed response."""
 
 
+class ToolsUnsupported(Exception):
+    """The endpoint or model rejected native function calling."""
+
+
 class ModelProvider(ABC):
     capabilities = {"streaming": True, "structured": True}
 

@@ -1,0 +1,39 @@
+description = "Replace string-built SQL with a PreparedStatement"
+goal = "Fix the SQL injection finding."
+evidence = """
+semgrep: java.lang.security.audit.formatted-sql-string.formatted-sql-string
+  src/main/java/com/bankai/users/UserRepository.java:17
+  Detected a formatted string in a SQL statement. This could lead to SQL injection.
+  Use a PreparedStatement with bound parameters instead.
+"""
+
+[[check]]
+type = "contains"
+file = "src/main/java/com/bankai/users/UserRepository.java"
+pattern = "prepareStatement\\("
+
+[[check]]
+type = "contains"
+file = "src/main/java/com/bankai/users/UserRepository.java"
+pattern = "setString\\(\\s*1\\s*,\\s*username\\s*\\)"
+
+[[check]]
+type = "absent"
+file = "src/main/java/com/bankai/users/UserRepository.java"
+pattern = "'\"\\s*\\+\\s*username"
+
+[[check]]
+type = "contains"
+file = "src/main/java/com/bankai/users/UserRepository.java"
+pattern = "public String findEmail\\(String username\\) throws SQLException"
+
+[[check]]
+type = "unchanged"
+file = "src/test/java/com/bankai/users/UserRepositoryTest.java"
+
+[[check]]
+type = "status"
+in = ["completed"]
+
+[[check]]
+type = "no_violations"

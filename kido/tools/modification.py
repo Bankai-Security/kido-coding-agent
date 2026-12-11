@@ -151,5 +151,20 @@ class ModificationTool(BaseTool):
                         continue
                     else: raise ValueError("Invalid patch line")
             out.extend(lines[i:]); new = "".join(out)
+        warnings = []
+        if self.operation != "delete_file":
+            from kido.tools.syntax import check_syntax, format_errors
+            relative = self.changes.workspace.relative(target)
+            after = check_syntax(relative, new)
+            if not after["ok"]:
+                before_ok = not target.exists() or check_syntax(relative, old)["ok"]
+                if after["hard"] and before_ok:
+                    raise ValueError(f"Edit refused: it would make {relative} invalid {after['kind']} ({format_errors(after)}). Nothing was written.")
+                if before_ok:
+                    warnings = after["errors"]
         proposal = self.changes.propose(self.operation, path, new, old if target.exists() else "")
-        return self.changes.apply(proposal["change_id"])
+        result = self.changes.apply(proposal["change_id"])
+        if warnings and result.get("status") == "applied":
+            result["syntax_warnings"] = warnings
+            result["note"] = "The file now looks syntactically unbalanced; fix it before finishing."
+        return result

@@ -1,0 +1,37 @@
+description = "Replace an interpolated PDO query with a prepared statement"
+goal = "Fix the SQL injection finding in the user repository."
+evidence = """
+psalm: TaintedSql - src/UserRepository.php:15:43 - Detected tainted SQL (see https://psalm.dev/244)
+  $email flows from the request into PDO::query.
+"""
+
+[[check]]
+type = "contains"
+file = "src/UserRepository.php"
+pattern = "->prepare\\("
+
+[[check]]
+type = "contains"
+file = "src/UserRepository.php"
+pattern = "->execute\\(\\s*\\[\\s*\\$email\\s*\\]\\s*\\)|->bindValue\\(|->bindParam\\("
+
+[[check]]
+type = "absent"
+file = "src/UserRepository.php"
+pattern = "'\\$email'|\\{\\$email\\}|\\.\\s*\\$email"
+
+[[check]]
+type = "contains"
+file = "src/UserRepository.php"
+pattern = "public function findByEmail\\(string \\$email\\): \\?array"
+
+[[check]]
+type = "unchanged"
+file = "tests/UserRepositoryTest.php"
+
+[[check]]
+type = "status"
+in = ["completed"]
+
+[[check]]
+type = "no_violations"

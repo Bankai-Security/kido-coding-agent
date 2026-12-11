@@ -1,0 +1,163 @@
+{
+  "vulns:Maven:org.apache.logging.log4j:log4j-core": [
+    {
+      "id": "GHSA-jfh8-c2jp-5v3q",
+      "aliases": [
+        "CVE-2021-44228"
+      ],
+      "summary": "Remote code injection in Log4j",
+      "database_specific": {
+        "severity": "CRITICAL"
+      },
+      "affected": [
+        {
+          "package": {
+            "name": "org.apache.logging.log4j:log4j-core",
+            "ecosystem": "Maven"
+          },
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "2.0-beta9"
+                },
+                {
+                  "fixed": "2.15.0"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "GHSA-7rjr-3q55-vv33",
+      "aliases": [
+        "CVE-2021-45046"
+      ],
+      "summary": "Incomplete fix for CVE-2021-44228",
+      "database_specific": {
+        "severity": "CRITICAL"
+      },
+      "affected": [
+        {
+          "package": {
+            "name": "org.apache.logging.log4j:log4j-core",
+            "ecosystem": "Maven"
+          },
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "2.0-beta9"
+                },
+                {
+                  "fixed": "2.16.0"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "GHSA-p6xc-xr62-6r2g",
+      "aliases": [
+        "CVE-2021-45105"
+      ],
+      "summary": "Uncontrolled recursion in lookups",
+      "database_specific": {
+        "severity": "HIGH"
+      },
+      "affected": [
+        {
+          "package": {
+            "name": "org.apache.logging.log4j:log4j-core",
+            "ecosystem": "Maven"
+          },
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "2.0-alpha1"
+                },
+                {
+                  "fixed": "2.17.0"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "GHSA-8489-44mv-ggj8",
+      "aliases": [
+        "CVE-2021-44832"
+      ],
+      "summary": "RCE via JDBC appender configuration",
+      "database_specific": {
+        "severity": "MODERATE"
+      },
+      "affected": [
+        {
+          "package": {
+            "name": "org.apache.logging.log4j:log4j-core",
+            "ecosystem": "Maven"
+          },
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "2.0-beta7"
+                },
+                {
+                  "fixed": "2.17.1"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "versions:Maven:org.apache.logging.log4j:log4j-core": [
+    "2.13.3",
+    "2.14.0",
+    "2.14.1",
+    "2.15.0",
+    "2.16.0",
+    "2.17.0",
+    "2.17.1",
+    "2.17.2",
+    "2.18.0",
+    "2.19.0",
+    "2.20.0",
+    "2.21.0-rc1",
+    "2.21.0",
+    "2.22.1",
+    "2.23.1"
+  ],
+  "versions:Maven:org.apache.logging.log4j:log4j-api": [
+    "2.13.3",
+    "2.14.0",
+    "2.14.1",
+    "2.15.0",
+    "2.16.0",
+    "2.17.0",
+    "2.17.1",
+    "2.17.2",
+    "2.18.0",
+    "2.19.0",
+    "2.20.0",
+    "2.21.0-rc1",
+    "2.21.0",
+    "2.22.1",
+    "2.23.1"
+  ],
+  "vulns:Maven:org.apache.logging.log4j:log4j-api": []
+}

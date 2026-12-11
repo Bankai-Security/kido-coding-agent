@@ -56,6 +56,8 @@ class RunTaskTests(unittest.TestCase):
 
     def run_script(self, responses, **options):
         provider = ScriptedProvider(responses)
+        options.setdefault("self_review", False)
+        options.setdefault("lookup_client", False)
         return run_task(self.root, "Fix log4j", provider=provider, **options), provider
 
     def test_bumps_manifest_and_reports_change(self):
@@ -141,7 +143,7 @@ class RunTaskTests(unittest.TestCase):
         class Broken:
             def chat(self, messages, structured=False):
                 raise ConnectionError("model offline")
-        result = run_task(self.root, "Fix", provider=Broken())
+        result = run_task(self.root, "Fix", provider=Broken(), lookup_client=False)
         self.assertEqual(result.status, "error")
         self.assertIn("model offline", result.summary)
 

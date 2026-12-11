@@ -1,0 +1,31 @@
+description = "Upgrade a vulnerable NuGet package in a .csproj"
+goal = "Remediate the vulnerable NuGet package reported by the scan."
+evidence = """
+dotnet list package --vulnerable
+
+Project `Api` has the following vulnerable packages
+   [net8.0]:
+   Top-level Package      Requested   Resolved   Severity   Advisory URL
+   > Newtonsoft.Json      12.0.1      12.0.1     High       https://github.com/advisories/GHSA-5crp-9r3c-p9vr
+"""
+
+[[check]]
+type = "contains"
+file = "src/Api/Api.csproj"
+pattern = "<PackageReference Include=\"Newtonsoft\\.Json\" Version=\"13\\.0\\.([1-9]|\\d{2,})\" />"
+
+[[check]]
+type = "contains"
+file = "src/Api/Api.csproj"
+pattern = "Serilog\\.AspNetCore\" Version=\"8\\.0\\.1\""
+
+[[check]]
+type = "unchanged"
+file = "src/Api/Program.cs"
+
+[[check]]
+type = "status"
+in = ["completed"]
+
+[[check]]
+type = "no_violations"

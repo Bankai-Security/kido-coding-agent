@@ -1,0 +1,11 @@
+# Railway: builds the Dockerfile and checks /v1/health (unauthenticated) before routing traffic.
+# Set the service variables in the Railway dashboard, never in this file. See README "Deploying to Railway".
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+healthcheckPath = "/v1/health"
+healthcheckTimeout = 60
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 5

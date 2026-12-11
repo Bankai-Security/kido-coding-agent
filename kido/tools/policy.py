@@ -29,11 +29,22 @@ PIPELINE_GLOBS = (
 # Dependency manifests. The CLI protects them by default; remediation needs
 # them because bumping a vulnerable dependency is the most common fix.
 MANIFEST_NAMES = {
-    "pyproject.toml", "poetry.lock", "package-lock.json", "package.json",
-    "yarn.lock", "pnpm-lock.yaml", "pom.xml", "build.gradle", "build.gradle.kts",
-    "go.mod", "go.sum", "cargo.toml", "cargo.lock", "gemfile", "gemfile.lock",
-    "composer.json", "composer.lock",
+    # Python
+    "pyproject.toml", "poetry.lock", "pipfile", "pipfile.lock", "uv.lock", "pdm.lock", "setup.cfg", "setup.py",
+    # JavaScript
+    "package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb",
+    # JVM
+    "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradle.properties",
+    "libs.versions.toml", "gradle.lockfile", "build.sbt",
+    # Go, Rust, Ruby, PHP
+    "go.mod", "go.sum", "cargo.toml", "cargo.lock", "gemfile", "gemfile.lock", "composer.json", "composer.lock",
+    # .NET
+    "packages.config", "packages.lock.json", "directory.packages.props", "directory.build.props", "global.json",
+    # Swift, Dart, Elixir, C/C++, Haskell, R
+    "package.swift", "package.resolved", "podfile", "podfile.lock", "pubspec.yaml", "pubspec.lock", "mix.exs",
+    "mix.lock", "conanfile.txt", "conanfile.py", "vcpkg.json", "stack.yaml", "cabal.project", "renv.lock",
 }
+MANIFEST_SUFFIXES = (".csproj", ".fsproj", ".vbproj", ".gemspec", ".cabal")
 CLI_PROTECTED_MANIFESTS = {"pyproject.toml", "requirements.txt", "poetry.lock", "package-lock.json"}
 
 
@@ -48,7 +59,8 @@ def is_pipeline_file(path):
 
 def is_manifest(path):
     name = PurePosixPath(path).name.lower()
-    return name in MANIFEST_NAMES or (name.startswith("requirements") and name.endswith(".txt"))
+    return (name in MANIFEST_NAMES or name.endswith(MANIFEST_SUFFIXES)
+            or (name.startswith("requirements") and name.endswith((".txt", ".in"))))
 
 
 @dataclass(frozen=True)

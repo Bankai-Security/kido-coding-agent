@@ -12,7 +12,44 @@ from kido.tools.base import BaseTool
 from kido.tools.search import walk_files
 
 LANGUAGES = {".py": "Python", ".js": "JavaScript", ".jsx": "JavaScript", ".ts": "TypeScript", ".tsx": "TypeScript", ".java": "Java", ".go": "Go", ".rs": "Rust", ".c": "C", ".h": "C", ".cpp": "C++", ".cs": "C#", ".rb": "Ruby", ".php": "PHP", ".html": "HTML", ".css": "CSS", ".md": "Markdown", ".json": "JSON", ".toml": "TOML", ".yaml": "YAML", ".yml": "YAML", ".kt": "Kotlin", ".kts": "Kotlin", ".scala": "Scala", ".xml": "XML", ".gradle": "Gradle", ".properties": "Properties", ".sh": "Shell", ".sql": "SQL", ".txt": "Text"}
-SPECIAL_FILES = {"jenkinsfile": "Jenkinsfile", "dockerfile": "Dockerfile", "makefile": "Makefile"}
+LANGUAGES.update({
+    ".mjs": "JavaScript", ".cjs": "JavaScript", ".mts": "TypeScript", ".cts": "TypeScript", ".vue": "Vue",
+    ".svelte": "Svelte", ".cc": "C++", ".cxx": "C++", ".hpp": "C++", ".hh": "C++", ".hxx": "C++", ".m": "Objective-C",
+    ".mm": "Objective-C", ".swift": "Swift", ".dart": "Dart", ".ex": "Elixir", ".exs": "Elixir", ".erl": "Erlang",
+    ".hs": "Haskell", ".lua": "Lua", ".r": "R", ".jl": "Julia", ".fs": "F#", ".fsx": "F#", ".vb": "Visual Basic",
+    ".clj": "Clojure", ".groovy": "Groovy", ".pl": "Perl", ".pm": "Perl", ".ps1": "PowerShell", ".bash": "Shell",
+    ".zsh": "Shell", ".zig": "Zig", ".nim": "Nim", ".ml": "OCaml", ".sbt": "Scala", ".gemspec": "Ruby",
+    ".rake": "Ruby", ".erb": "Ruby", ".cshtml": "C#", ".razor": "C#", ".tf": "Terraform", ".hcl": "HCL",
+    ".proto": "Protobuf", ".sol": "Solidity", ".graphql": "GraphQL", ".csproj": "XML", ".fsproj": "XML",
+    ".vbproj": "XML", ".props": "XML", ".targets": "XML", ".config": "XML", ".ini": "Text", ".cfg": "Text",
+})
+SPECIAL_FILES = {"jenkinsfile": "Jenkinsfile", "dockerfile": "Dockerfile", "makefile": "Makefile", "gemfile": "Ruby",
+                 "rakefile": "Ruby", "podfile": "Ruby", "vagrantfile": "Ruby", "brewfile": "Ruby",
+                 "cmakelists.txt": "CMake", "procfile": "Text", "pipfile": "TOML"}
+
+# Declarations per language: (pattern, kind). The first group is the symbol name.
+SYMBOL_PATTERNS = {
+    (".go",): [(r"^func\s+(?:\([^)]*\)\s*)?(\w+)", "function"), (r"^type\s+(\w+)\s+(?:struct|interface)", "class")],
+    (".rs",): [(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|const\s+|unsafe\s+)*fn\s+(\w+)", "function"),
+               (r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait|union|mod)\s+(\w+)", "class"),
+               (r"^\s*impl(?:<[^>]*>)?\s+(?:[\w:<>]+\s+for\s+)?(\w+)", "class")],
+    (".rb", ".rake", ".gemspec"): [(r"^\s*def\s+(?:self\.)?(\w+[?!=]?)", "function"), (r"^\s*(?:class|module)\s+([\w:]+)", "class")],
+    (".php",): [(r"^\s*(?:(?:public|private|protected|static|final|abstract)\s+)*function\s+&?(\w+)", "function"),
+                (r"^\s*(?:(?:final|abstract|readonly)\s+)*(?:class|interface|trait|enum)\s+(\w+)", "class")],
+    (".swift",): [(r"^\s*(?:@\w+\s+)*(?:(?:public|private|fileprivate|internal|open|static|final|override|mutating|class)\s+)*func\s+(\w+)", "function"),
+                  (r"^\s*(?:(?:public|private|fileprivate|internal|open|final)\s+)*(?:class|struct|enum|protocol|actor|extension)\s+(\w+)", "class")],
+    (".dart",): [(r"^\s*(?:abstract\s+|sealed\s+|base\s+|final\s+)*(?:class|mixin|enum|extension)\s+(\w+)", "class"),
+                 (r"^\s*(?:static\s+)?(?:Future<[^>]*>|Stream<[^>]*>|[\w<>?,\[\] ]+)\s+(\w+)\s*\([^;]*\)\s*(?:async\s*)?[{=]", "function")],
+    (".ex", ".exs"): [(r"^\s*defmodule\s+([\w.]+)", "class"), (r"^\s*defp?\s+(\w+[?!]?)", "function")],
+    (".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx", ".m", ".mm"): [
+        (r"^\s*(?:class|struct|enum|union|namespace)\s+(\w+)\s*[:{]?", "class"),
+        (r"^(?!\s*(?:if|for|while|switch|return|else)\b)[\w:*&<>,\s]+?\b(\w+)\s*\([^;]*\)\s*(?:const\s*)?\{?\s*$", "function")],
+    (".scala", ".sbt"): [(r"^\s*(?:(?:private|protected|final|sealed|abstract|implicit|case|override)\s+)*(?:class|object|trait|enum)\s+(\w+)", "class"),
+                         (r"^\s*(?:(?:private|protected|final|override|implicit)\s+)*def\s+(\w+)", "function")],
+}
+SYMBOL_TABLE = {suffix: [(__import__("re").compile(p), k) for p, k in patterns]
+                for suffixes, patterns in SYMBOL_PATTERNS.items() for suffix in suffixes}
+IMPORT_PATTERN = r"\s*(?:import|from|use|using|require(?:_relative)?|alias|#include|include)\s+(?:static\s+)?[<\"'(]?([\w./:\\-]+)"
 
 
 def language_of(file):
@@ -85,9 +122,20 @@ class RepositoryIndex:
                     symbols.append((node.name,"class" if isinstance(node,ast.ClassDef) else "function",node.lineno,end,"\n".join(text.splitlines()[node.lineno-1:end])))
                 elif isinstance(node,ast.Import): imports.extend(a.name for a in node.names)
                 elif isinstance(node,ast.ImportFrom): imports.append(node.module or "")
+        elif "." + path.rsplit(".", 1)[-1].lower() in SYMBOL_TABLE:
+            import re
+            patterns = SYMBOL_TABLE["." + path.rsplit(".", 1)[-1].lower()]
+            for i, line in enumerate(text.splitlines(), 1):
+                for pattern, kind in patterns:
+                    m = pattern.match(line)
+                    if m and m.group(1) not in {"if", "for", "while", "switch", "return", "main_"}:
+                        symbols.append((m.group(1), kind, i, i, line.strip()[:200]))
+                        break
+                m = re.match(IMPORT_PATTERN, line)
+                if m: imports.append(m.group(1))
         else:
             import re
-            jvm=path.endswith((".java",".kt",".scala",".cs"))
+            jvm=path.endswith((".java",".kt",".kts",".cs",".groovy"))
             for i,line in enumerate(text.splitlines(),1):
                 m=re.match(r"\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|def|interface|enum|struct|trait|type)\s+(\w+)",line)
                 if not m and jvm:

@@ -1,0 +1,101 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from kido.api import run_task
+
+POM = """<project>
+  <dependencies>
+    <dependency><artifactId>log4j-core</artifactId><version>2.14.1</version></dependency>
+  </dependencies>
+</project>
+"""
+
+
+def tool(name, **arguments):
+    return json.dumps({"action": "tool", "tool": name, "arguments": arguments})
+
+
+def final(answer="Done"):
+    return json.dumps({"action": "final", "answer": answer})
+
+
+def review(verdict, issues=(), title="Upgrade log4j-core to 2.17.1"):
+    return json.dumps({"verdict": verdict, "issues": list(issues),
+                       "pr": {"title": title, "root_cause": "log4j-core 2.14.1 is vulnerable to CVE-2021-44228.",
+                              "changes": "pom.xml: bump log4j-core.", "risk": "Patch release.",
+                              "testing": "Run mvn verify."}})
+
+
+class ScriptedProvider:
+    def __init__(self, responses):
+        self.responses = iter(responses)
+        self.requests = []
+
+    def chat(self, messages, structured=False):
+        self.requests.append(list(messages))
+        return next(self.responses)
+
+
+class ReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        (self.root / "pom.xml").write_text(POM, encoding="utf-8")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def run_script(self, responses):
+        provider = ScriptedProvider(responses)
+        return run_task(self.root, "Fix log4j", provider=provider, lookup_client=False), provider
+
+    def test_approve_produces_pr_description(self):
+        result, provider = self.run_script([
+            tool("edit_file", path="pom.xml", old_text="2.14.1", new_text="2.17.1"),
+            final("Bumped"), review("approve"),
+        ])
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.review["verdict"], "approve")
+        self.assertIn("## Upgrade log4j-core to 2.17.1", result.pr_description)
+        self.assertIn("**Root cause**", result.pr_description)
+        self.assertIn("All edited files passed syntax checks.", result.pr_description)
+        reviewer_input = provider.requests[-1][1]["content"]
+        self.assertIn("-    <dependency><artifactId>log4j-core</artifactId><version>2.14.1", reviewer_input)
+
+    def test_revise_runs_exactly_one_more_round(self):
+        result, provider = self.run_script([
+            tool("edit_file", path="pom.xml", old_text="2.14.1", new_text="2.15.0"),
+            final("Bumped to 2.15.0"),
+            review("revise", ["2.15.0 is still affected by CVE-2021-45046; use 2.17.1"]),
+            tool("edit_file", path="pom.xml", old_text="2.15.0", new_text="2.17.1"),
+            final("Bumped to 2.17.1"),
+            review("revise", ["nitpick"]),
+        ])
+        self.assertEqual(result.status, "completed")
+        self.assertIn("2.17.1", (self.root / "pom.xml").read_text(encoding="utf-8"))
+        self.assertEqual(result.summary, "Bumped to 2.17.1")
+        self.assertEqual(result.review["revisions"], 1)
+        feedback = [m["content"] for m in provider.requests[3] if m["role"] == "user"][-1]
+        self.assertIn("CVE-2021-45046", feedback)
+        self.assertIn("**Open review notes**", result.pr_description)
+
+    def test_no_review_without_changes(self):
+        result, provider = self.run_script([final("Nothing to do")])
+        self.assertEqual(result.status, "no_change")
+        self.assertIsNone(result.review)
+        self.assertEqual(len(provider.requests), 1)
+
+    def test_broken_review_does_not_block(self):
+        result, _ = self.run_script([
+            tool("edit_file", path="pom.xml", old_text="2.14.1", new_text="2.17.1"),
+            final("Bumped"), "not json at all",
+        ])
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.review["verdict"], "unavailable")
+        self.assertIsNone(result.pr_description)
+
+
+if __name__ == "__main__":
+    unittest.main()

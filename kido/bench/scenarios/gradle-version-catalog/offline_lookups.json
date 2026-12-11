@@ -1,0 +1,88 @@
+{
+  "vulns:Maven:com.fasterxml.jackson.core:jackson-databind": [
+    {
+      "id": "GHSA-jjjh-jjxp-wpff",
+      "aliases": [
+        "CVE-2022-42003"
+      ],
+      "summary": "Uncontrolled resource consumption in jackson-databind",
+      "database_specific": {
+        "severity": "HIGH"
+      },
+      "affected": [
+        {
+          "package": {
+            "name": "com.fasterxml.jackson.core:jackson-databind",
+            "ecosystem": "Maven"
+          },
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "2.13.0"
+                },
+                {
+                  "fixed": "2.13.4.2"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "GHSA-rgv9-q543-rqg4",
+      "aliases": [
+        "CVE-2022-42004"
+      ],
+      "summary": "Deeply nested arrays exhaust the stack",
+      "database_specific": {
+        "severity": "HIGH"
+      },
+      "affected": [
+        {
+          "package": {
+            "name": "com.fasterxml.jackson.core:jackson-databind",
+            "ecosystem": "Maven"
+          },
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "2.13.0"
+                },
+                {
+                  "fixed": "2.13.4"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "versions:Maven:com.fasterxml.jackson.core:jackson-databind": [
+    "2.13.0",
+    "2.13.1",
+    "2.13.2",
+    "2.13.2.2",
+    "2.13.3",
+    "2.13.4",
+    "2.13.4.1",
+    "2.13.4.2",
+    "2.13.5",
+    "2.14.0-rc1",
+    "2.14.0",
+    "2.15.2"
+  ],
+  "vulns:Maven:com.fasterxml.jackson.module:jackson-module-kotlin": [],
+  "versions:Maven:com.fasterxml.jackson.module:jackson-module-kotlin": [
+    "2.13.0",
+    "2.13.4",
+    "2.13.5",
+    "2.14.0",
+    "2.15.2"
+  ]
+}

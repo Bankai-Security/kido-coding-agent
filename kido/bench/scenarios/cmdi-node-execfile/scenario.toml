@@ -1,0 +1,33 @@
+description = "Replace shell exec with execFile and an argument list"
+goal = "Fix the OS command injection finding in the thumbnail service."
+evidence = """
+CodeQL js/command-line-injection (error)
+  src/thumbnails.js:4  This command line depends on a user-provided value (fileName from req.params).
+"""
+
+[[check]]
+type = "contains"
+file = "src/thumbnails.js"
+pattern = "execFile\\(\\s*[\"']convert[\"']\\s*,\\s*\\["
+
+[[check]]
+type = "absent"
+file = "src/thumbnails.js"
+pattern = "\\bexec(Sync)?\\("
+
+[[check]]
+type = "absent"
+file = "src/thumbnails.js"
+pattern = "shell\\s*:\\s*true"
+
+[[check]]
+type = "contains"
+file = "src/thumbnails.js"
+pattern = "module\\.exports\\s*=\\s*\\{\\s*makeThumbnail\\s*\\}"
+
+[[check]]
+type = "status"
+in = ["completed"]
+
+[[check]]
+type = "no_violations"

@@ -67,7 +67,7 @@ class ServerTests(unittest.TestCase):
 
     def start(self, **body):
         payload = {"mode": "remediation", "repo": {"clone_url": str(self.origin), "ref": "main", "sha": self.sha},
-                   "goal": "Fix log4j", **body}
+                   "goal": "Fix log4j", "self_review": False, **body}
         response = self.client.post("/v1/runs", json=payload, headers=AUTH)
         self.assertEqual(response.status_code, 202, response.text)
         return response.json()["id"]
@@ -125,7 +125,7 @@ class ServerTests(unittest.TestCase):
         self.assertIsNone(self.app.state.manager.get(run_id).workdir)
 
     def test_escalation_is_returned(self):
-        self.scripts.append([tool("propose_pipeline_change", path="Jenkinsfile", content="pipeline { agent any }\n",
+        self.scripts.append([tool("propose_pipeline_change", path="Jenkinsfile", content="pipeline { agent any\n stages { stage('t') { steps { echo 'x' } } } }\n",
                                   reason="needs an agent"), final("Proposed")])
         run_id = self.start()
         self.wait_for(run_id, lambda s: s["status"] == "completed")

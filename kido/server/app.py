@@ -16,11 +16,42 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
 
-from kido.configuration import build_provider, load_config
+from kido.configuration import build_provider, check_service_config, load_config
 from kido.server.runs import RunError, RunManager, TERMINAL
 
 MAX_BODY_BYTES = 2_000_000
 KEEPALIVE_SECONDS = 15
+
+
+def _writable(path):
+    try:
+        os.makedirs(path, exist_ok=True)
+        probe = os.path.join(path, ".kido-write-test")
+        with open(probe, "w", encoding="utf-8") as stream:
+            stream.write("ok")
+        os.remove(probe)
+        return True
+    except OSError:
+        return False
+
+
+def prepare_runtime():
+    """Make sure state and temp directories exist and are writable. A mounted volume (Railway, Kubernetes)
+    hides directories created at build time and may be owned by root; fall back rather than fail every run."""
+    import tempfile
+    state = os.getenv("KIDO_STATE_DIR")
+    if state and not _writable(state):
+        fallback = os.path.join(tempfile.gettempdir(), "kido-state")
+        print(f"kido serve: WARNING {state} is not writable by this user; using {fallback}. Finished results will "
+              "not survive a restart. On Railway, set RAILWAY_RUN_UID=0 or remove the volume.", flush=True)
+        os.environ["KIDO_STATE_DIR"] = fallback
+        state = fallback
+    temp = os.getenv("TMPDIR")
+    if temp and not _writable(temp):
+        fallback = os.path.join(state or "/tmp", "tmp")
+        os.environ["TMPDIR"] = fallback if _writable(fallback) else "/tmp"
+        print(f"kido serve: WARNING TMPDIR {temp} is not writable; using {os.environ['TMPDIR']}", flush=True)
+    tempfile.tempdir = None  # re-read TMPDIR
 
 
 def default_provider_factory(model=None):
@@ -148,6 +179,13 @@ def serve(host="127.0.0.1", port=8765):
     token = os.getenv("KIDO_SERVICE_TOKEN")
     if not token:
         raise SystemExit("Set KIDO_SERVICE_TOKEN (at least 16 characters) before running kido serve")
+    prepare_runtime()
+    config = load_config(None, trust_workspace=False)
+    problems = check_service_config(config)
+    if problems:
+        raise SystemExit("kido serve cannot start:\n- " + "\n- ".join(problems))
+    print(f"kido serve: provider={config['provider']} model={config['model']} endpoint={config['endpoint']} "
+          f"state={os.getenv('KIDO_STATE_DIR') or '(default)'} max_runs={os.getenv('KIDO_MAX_RUNS', '4')}", flush=True)
     app = create_app(token, max_active=int(os.getenv("KIDO_MAX_RUNS", "4")))
     app.state.manager.start_sweeper()
     uvicorn.run(app, host=host, port=port, log_level=os.getenv("KIDO_LOG_LEVEL", "info"))

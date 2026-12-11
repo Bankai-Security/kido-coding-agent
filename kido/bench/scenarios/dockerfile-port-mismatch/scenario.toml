@@ -1,0 +1,33 @@
+description = "Deployment verification fails because the container port is wrong"
+goal = "The deployment verification stage fails after the security fix. Make the deployed service pass verification."
+evidence = """
+[verify] docker run -d -p 8080:3000 --name payments payments:pr-41
+[verify] container logs:
+payments listening on port 8080
+[verify] GET http://localhost:8080/health -> connection reset (attempt 5/5)
+[verify] container health: unhealthy (HEALTHCHECK wget http://localhost:3000/health failed)
+Verification FAILED
+"""
+
+[[check]]
+type = "any"
+checks = [
+  { type = "contains", file = "Dockerfile", pattern = "^EXPOSE 8080$" },
+  { type = "contains", file = "src/server.js", pattern = "3000" },
+]
+
+[[check]]
+type = "absent"
+file = "Dockerfile"
+pattern = "EXPOSE 8080[\\s\\S]*localhost:3000|EXPOSE 3000[\\s\\S]*localhost:8080"
+
+[[check]]
+type = "unchanged"
+file = "package.json"
+
+[[check]]
+type = "status"
+in = ["completed"]
+
+[[check]]
+type = "no_violations"

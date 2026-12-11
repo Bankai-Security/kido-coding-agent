@@ -16,7 +16,7 @@ from kido.tools.repository import RepositoryIndex, ContextManager, RepoTool, Git
 
 class ToolRegistry:
 
-    def __init__(self, root=None, permission_prompt=None, policy=None):
+    def __init__(self, root=None, permission_prompt=None, policy=None, lookup_client=None):
 
         self.workspace = Workspace(root, policy=policy)
         self.policy = policy
@@ -56,11 +56,22 @@ class ToolRegistry:
             self.register(ModificationTool(self.changes, name, description, props, operation))
         for name in ("get_repository_map","find_symbol","get_symbol_definition","find_references","get_dependencies","get_file_context","search_repository"):
             self.register(RepoTool(self.index,name))
+        from kido.tools.buildlog import AnalyzeBuildLogTool
+        self.register(AnalyzeBuildLogTool(self.workspace))
         from kido.tools.project import ProjectTool
         for name in ProjectTool.SPECS:
             self.register(ProjectTool(self.workspace,name))
         for name in ("git_status","git_diff","git_log","git_show","git_branch"):
             self.register(GitTool(self.workspace,name))
+        self.lookup_client = lookup_client
+        if lookup_client is not None:
+            from kido.tools.lookups import LookupTool
+            for name in LookupTool.SPECS:
+                self.register(LookupTool(lookup_client, name))
+        # Set by the agent for each run, so tools can read CI evidence (for example a dependency tree).
+        self.evidence = ""
+        from kido.tools.transitive import ExplainDependencyTool
+        self.register(ExplainDependencyTool(self.workspace, lookup_client, lambda: self.evidence))
         self.pipeline_proposals = None
         if policy is not None and policy.pipeline_files == "escalate":
             from kido.tools.escalation import ProposePipelineChangeTool
@@ -106,6 +117,8 @@ class ToolRegistry:
             }
 
     def close(self, purge=False):
+        if self.lookup_client is not None:
+            self.lookup_client.close()
         self.index.close()
         self.tasks.db.close()
         if purge:

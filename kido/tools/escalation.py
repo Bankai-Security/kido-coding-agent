@@ -31,6 +31,16 @@ class ProposePipelineChangeTool(BaseTool):
             raise ValueError("Proposed content is empty")
         if len(content.encode("utf-8")) > MAX_PROPOSAL_BYTES:
             raise ValueError("Proposed content is too large")
+        if "jenkinsfile" in relative.lower():
+            from kido.tools.syntax import check_jenkinsfile, format_errors
+            checked = check_jenkinsfile(content)
+            if not checked["ok"]:
+                raise ValueError(f"Proposed Jenkinsfile is not valid: {format_errors(checked)}")
+        else:
+            from kido.tools.syntax import check_syntax, format_errors
+            checked = check_syntax(relative, content)
+            if not checked["ok"]:
+                raise ValueError(f"Proposed {relative} is not valid: {format_errors(checked)}")
         current = target.read_text(encoding="utf-8") if target.is_file() else None
         if current == content:
             raise ValueError("Proposed content is identical to the current file")

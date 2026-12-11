@@ -19,4 +19,4 @@ kido = "kido.cli:main"
 include = ["kido*"]
 
 [tool.setuptools.package-data]
-kido = ["ascii-art.txt"]
+kido = ["ascii-art.txt", "bench/scenarios/**/*"]

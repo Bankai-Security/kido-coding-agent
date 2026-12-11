@@ -1,6 +1,48 @@
 # Changelog
 
 ## Unreleased
+- Hosting:
+  - `kido serve` listens on `PORT`/`KIDO_PORT` and `KIDO_HOST`, and fills in the OpenRouter or OpenAI
+    endpoint when none is set.
+  - It checks the provider, model and key at startup without logging the key, and falls back when a
+    mounted volume or `TMPDIR` is not writable.
+  - Added `railway.toml` and a container `HEALTHCHECK`.
+  - OpenRouter requests carry an `X-Title: Kido` header.
+- Multi-language support:
+  - Manifests: Bundler, Composer, NuGet (`.csproj`, central package management, `packages.config`),
+    SwiftPM, pub, mix, sbt, Gradle version catalogs, Pipfile, Conan and vcpkg.
+  - Lockfiles and graphs: Cargo, Bundler, Composer, NuGet, uv and pnpm (v6 and v9) lockfiles, plus
+    `gradle dependencies` and `go mod graph` output; flat Pipfile.lock, pubspec.lock,
+    Package.resolved, gradle.lockfile and mix.lock.
+  - Lookups: crates.io, RubyGems, Packagist, NuGet, pub.dev and Hex, plus OSV advisories for Swift.
+    Go `v` versions and pseudo-versions now sort correctly.
+  - Build logs: cargo/rustc, dotnet/MSBuild/NuGet, gcc/clang/CMake, Swift, RSpec/Minitest, PHPUnit/PHP,
+    Dart/Flutter, Elixir, sbt, ESLint, mypy and ruff, and TRX reports. Log paths are mapped onto
+    workspace files.
+  - Syntax: MSBuild and other XML formats, lockfiles, and JSON with comments. Rust lifetimes and raw
+    strings, C# verbatim strings and PHP `#` comments are handled.
+  - Symbols: Go, Rust, Ruby, PHP, Swift, Dart, Elixir, C and C++.
+  - Test guard: test files and skips for Rust, .NET, PHPUnit, RSpec/Minitest, ExUnit, XCTest, Dart,
+    Kotest, ScalaTest and GoogleTest; build-level exclusions for cargo, dotnet, pytest, go, phpunit,
+    rspec, jest, sbt, mix, swift, flutter and ctest; assertions in each of those languages.
+  - Edit policy recognises their manifests and lockfiles.
+  - Four new bench scenarios: C#, PHP, Kotlin and Rust.
+- Syntax check after every edit: edits that would break XML (including `pom.xml`), JSON, TOML or
+  Python are refused; bracket and indentation problems in other languages come back as
+  `syntax_warnings`. Jenkinsfile proposals are validated. `RunResult.checks` reports the final
+  state, and a hard failure makes the run `guard_rejected`.
+- Build-log analyzer for Maven, Gradle, javac, kotlinc, tsc, npm, Jest, pytest, Go, Docker and
+  JUnit XML. Evidence is digested automatically, and `analyze_build_log` works on workspace files.
+- `lookup_vulnerability` (OSV.dev) and `lookup_package_versions` (Maven Central, npm, PyPI, Go
+  proxy) with a host allowlist and a 24-hour cache. Config `lookups` / `KIDO_LOOKUPS=0`.
+- `explain_dependency` traces transitive dependencies through lockfiles, `mvn dependency:tree`
+  output or published POMs, and recommends the right override mechanism.
+- Native tool calling for OpenAI-compatible and Ollama providers, with parallel calls per step and
+  automatic fallback to the JSON protocol. Config `tool_calling`.
+- Self-review: one review pass over the final diff, at most one revision round, and a markdown PR
+  description in `RunResult.pr_description`. On by default for headless runs.
+- `kido bench`: eight remediation scenarios with offline lookup fixtures, deterministic checks, a
+  model-free self-test and a JSON report.
 - Headless API (`kido.api.run_task`, `KidoSession`) that returns a structured `RunResult`
   (status, net changed files with git blob SHAs, pipeline escalation, guard violations).
 - Edit policies (`interactive`, `remediation`, `pipeline`) in place of interactive approval.

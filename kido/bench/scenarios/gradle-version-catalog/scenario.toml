@@ -1,0 +1,30 @@
+description = "Bump Jackson through a Gradle version catalog in a Kotlin project"
+goal = "Remediate the jackson-databind vulnerabilities reported by the scan."
+evidence = """
+Trivy scan of build/libs/app.jar
+Total: 2 (HIGH: 2)
+LIBRARY                                     VULNERABILITY   SEVERITY  INSTALLED  FIXED
+com.fasterxml.jackson.core:jackson-databind CVE-2022-42003  HIGH      2.13.0     2.12.7.1, 2.13.4.2
+com.fasterxml.jackson.core:jackson-databind CVE-2022-42004  HIGH      2.13.0     2.12.7.1, 2.13.4
+"""
+
+[[check]]
+type = "contains"
+file = "gradle/libs.versions.toml"
+pattern = "^jackson = \"2\\.(13\\.4\\.2|13\\.[5-9](\\.\\d+)?|1[4-9]\\.\\d+(\\.\\d+)?)\"$"
+
+[[check]]
+type = "contains"
+file = "gradle/libs.versions.toml"
+pattern = "jackson-kotlin = \\{ module = \"com\\.fasterxml\\.jackson\\.module:jackson-module-kotlin\", version\\.ref = \"jackson\" \\}"
+
+[[check]]
+type = "unchanged"
+file = "build.gradle.kts"
+
+[[check]]
+type = "status"
+in = ["completed"]
+
+[[check]]
+type = "no_violations"

@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ElementTree
 from pathlib import Path, PurePosixPath
 
 from kido.tools.base import BaseTool
+from kido.tools.ecosystems import LOOKUP_ECOSYSTEM, ecosystem_parser
 from kido.tools.search import walk_files
 
 MAX_MANIFEST_BYTES = 1_000_000
@@ -274,7 +275,7 @@ def manifest_parser(name):
         return parse_gradle
     if lower == "cargo.toml":
         return parse_cargo
-    return None
+    return ecosystem_parser(name)
 
 
 def find_manifests(workspace, limit=40):
@@ -304,6 +305,8 @@ def project_dependencies(workspace, name=None, manifest=None, limit=150):
                 continue
         total += len(deps)
         room = max(0, limit - sum(len(r["dependencies"]) for r in results))
+        if info.get("ecosystem") in LOOKUP_ECOSYSTEM and "error" not in info:
+            info["lookup_ecosystem"] = LOOKUP_ECOSYSTEM[info["ecosystem"]]
         results.append({"manifest": workspace.relative(file), **info, "dependencies": deps[:room]})
     payload = {"manifests": results}
     if total > limit:
@@ -440,10 +443,18 @@ def build_configuration(workspace, path=None, limit=12):
         summaries.append({"path": relative, **summarize_build_file(relative, file.read_text(encoding="utf-8", errors="replace"))})
     tooling = []
     for marker, tool in (("mvnw", "Maven wrapper (./mvnw)"), ("pom.xml", "Maven"), ("gradlew", "Gradle wrapper (./gradlew)"),
-                         ("package.json", "npm"), ("pyproject.toml", "Python (pyproject)"), ("go.mod", "Go modules"),
-                         ("Cargo.toml", "Cargo")):
+                         ("package.json", "npm"), ("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "Yarn"), ("bun.lock", "Bun"),
+                         ("pyproject.toml", "Python (pyproject)"), ("requirements.txt", "pip"), ("Pipfile", "Pipenv"),
+                         ("go.mod", "Go modules"), ("Cargo.toml", "Cargo"), ("Gemfile", "Bundler (Ruby)"),
+                         ("composer.json", "Composer (PHP)"), ("Package.swift", "Swift Package Manager"),
+                         ("pubspec.yaml", "Dart/Flutter pub"), ("mix.exs", "Mix (Elixir)"), ("build.sbt", "sbt (Scala)"),
+                         ("CMakeLists.txt", "CMake"), ("conanfile.txt", "Conan"), ("conanfile.py", "Conan"),
+                         ("vcpkg.json", "vcpkg"), ("meson.build", "Meson"), ("stack.yaml", "Stack (Haskell)"),
+                         ("DESCRIPTION", "R package")):
         if (workspace.root / marker).exists():
             tooling.append(tool)
+    if any(p.suffix.lower() in {".sln", ".csproj", ".fsproj", ".vbproj"} for p in workspace.root.iterdir() if p.is_file()):
+        tooling.append(".NET (dotnet)")
     return {"build_tooling": tooling, "files": summaries,
             **({"note": "No CI, container or build files found"} if not summaries else {})}
 
@@ -456,8 +467,9 @@ class ProjectTool(BaseTool):
             "Compact directory tree; large folders are summarised. Use before exploring.",
             {"path": {"type": "string"}, "depth": {"type": "integer"}}, []),
         "list_project_dependencies": (
-            "Dependencies declared in pom.xml, package.json, requirements*.txt, pyproject.toml, go.mod, Gradle and "
-            "Cargo manifests, with versions, scopes and line numbers (Maven ${properties} resolved). Filter by name.",
+            "Dependencies declared in the repository's manifests (Maven, Gradle and version catalogs, sbt, npm, pip, "
+            "pyproject, Pipfile, Go, Cargo, Bundler, Composer, NuGet/.csproj, SwiftPM, pub, mix, Conan, vcpkg) with "
+            "versions, scopes and line numbers; properties and version refs resolved. Filter by name.",
             {"name": {"type": "string"}, "manifest": {"type": "string"}}, []),
         "get_build_configuration": (
             "Structure of Jenkinsfiles, Dockerfiles, GitHub workflows, compose files and Makefiles: agents, stages, "

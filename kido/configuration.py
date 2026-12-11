@@ -5,10 +5,14 @@ from pathlib import Path
 
 DEFAULTS={"provider":"ollama","model":"qwen2.5-coder:3b","endpoint":"http://127.0.0.1:11434","api_key":None,"context_window":8192,"temperature":0.1,"timeout":180,"context_budget":6000,"command_timeout":120,"session_persistence":True,"validation_commands":[],
           "max_steps":10,"max_history_turns":3,"max_observation_length":6000,"max_output_tokens":1024,
-          "history_char_budget":48000,"max_protocol_errors":2,"max_total_tokens":0}
+          "history_char_budget":48000,"max_protocol_errors":2,"max_total_tokens":0,
+          "lookups":True,"tool_calling":"auto"}
 
 # Environment overrides win over files, so a service can be configured without writing config.
 ENV_OVERRIDES={"KIDO_PROVIDER":"provider","KIDO_MODEL":"model","KIDO_ENDPOINT":"endpoint","KIDO_API_KEY":"api_key"}
+# Hosted providers get their public endpoint when none was configured, instead of the local Ollama default.
+PROVIDER_ENDPOINTS={"openrouter":"https://openrouter.ai/api/v1","openai":"https://api.openai.com/v1"}
+HOSTED_PROVIDERS=set(PROVIDER_ENDPOINTS)
 
 def load_config(workspace=None, trust_workspace=True):
     config=dict(DEFAULTS)
@@ -25,10 +29,31 @@ def load_config(workspace=None, trust_workspace=True):
             config.update(loaded)
     for variable,key in ENV_OVERRIDES.items():
         if os.getenv(variable): config[key]=os.getenv(variable)
+    if config["endpoint"]==DEFAULTS["endpoint"] and config["provider"] in PROVIDER_ENDPOINTS:
+        config["endpoint"]=PROVIDER_ENDPOINTS[config["provider"]]
     return config
 
 
+def check_service_config(config):
+    """Problems that would make every headless run fail; returned as messages (no secrets)."""
+    problems=[]
+    if config["provider"] in HOSTED_PROVIDERS and not config.get("api_key"):
+        problems.append(f"KIDO_API_KEY is not set, but provider '{config['provider']}' needs an API key")
+    if config["provider"] in HOSTED_PROVIDERS and any(h in str(config["endpoint"]) for h in ("127.0.0.1","localhost")):
+        problems.append(f"KIDO_ENDPOINT points at {config['endpoint']}, but provider '{config['provider']}' is hosted")
+    if not config.get("model") or (config["provider"] in HOSTED_PROVIDERS and config["model"]==DEFAULTS["model"]):
+        problems.append("KIDO_MODEL is not set to a model the provider serves (for example an OpenRouter model ID)")
+    return problems
+
+
 def build_provider(config, model=None):
+    provider=_make_provider(config, model)
+    # Hosted OpenAI-style APIs support function calling reliably; local servers vary by model.
+    provider.native_default=config["provider"] in {"openai","openrouter"}
+    return provider
+
+
+def _make_provider(config, model=None):
     from kido.providers.ollama import OllamaProvider
     from kido.providers.openai_compatible import OpenAICompatibleProvider
     if config["provider"] in {"openai-compatible","openai","openrouter","lm-studio"}:

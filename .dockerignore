@@ -4,3 +4,9 @@ dist
 *.egg-info
 .git
 tests
+.venv
+.github
+assets
+.env
+.env.*
+*.sqlite3

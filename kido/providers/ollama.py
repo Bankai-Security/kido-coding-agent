@@ -1,6 +1,6 @@
 import httpx
 import json
-from kido.providers.base import ModelProvider
+from kido.providers.base import ModelProvider, ToolsUnsupported
 
 from kido.config import (
     MODEL_NAME,
@@ -58,6 +58,32 @@ class OllamaProvider(ModelProvider):
                     self.last_usage=_usage(item)
                     break
         return "".join(pieces)
+
+    def chat_tools(self, messages, tools, stream=False, on_chunk=None):
+        """Native function calling through /api/chat (non-streaming; Ollama sends tool calls whole)."""
+        converted=[]
+        for message in messages:
+            if message.get("tool_calls"):
+                converted.append({"role":"assistant","content":message.get("content") or "","tool_calls":[
+                    {"function":{"name":c["function"]["name"],"arguments":json.loads(c["function"]["arguments"] or "{}")}}
+                    for c in message["tool_calls"]]})
+            elif message.get("role")=="tool":
+                converted.append({"role":"tool","content":message.get("content") or ""})
+            else:
+                converted.append({"role":message["role"],"content":message.get("content") or ""})
+        payload={"model":self.model,"messages":converted,"tools":tools,"stream":False,
+                 "options":{"temperature":self.temperature,"num_ctx":self.context_window,"num_predict":self.max_tokens}}
+        response=httpx.post(f"{self.base_url}/api/chat",json=payload,timeout=self.timeout)
+        if response.status_code==400 and "tool" in response.text.lower():
+            raise ToolsUnsupported(response.text[:200])
+        response.raise_for_status()
+        body=response.json()
+        self.last_usage=_usage(body)
+        message=body.get("message") or {}
+        if on_chunk and message.get("content"): on_chunk(message["content"])
+        return {"content":message.get("content") or "","tool_calls":[
+            {"id":f"call_{i}","name":c["function"]["name"],"arguments":c["function"].get("arguments") or {}}
+            for i,c in enumerate(message.get("tool_calls") or [])]}
 
     def detect(self):
         try:

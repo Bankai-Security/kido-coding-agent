@@ -243,6 +243,7 @@ class RunManager:
             run = Run(mode, policy, body.get("model"), budget)
             self.runs[run.id] = run
         repo = dict(repo)
+        run.self_review = body.get("self_review", True) is not False
         run.thread = threading.Thread(target=self._run, args=(run, repo, goal, body.get("evidence"),
                                                               body.get("history")), daemon=True)
         run.thread.start()
@@ -264,7 +265,7 @@ class RunManager:
             run.set_status("running")
             result = run_task(workspace, goal, evidence=evidence, policy=run.policy, provider=provider,
                               budget=run.budget, model=run.model, on_event=run.emit, cancel_event=run.cancel_event,
-                              history=history)
+                              history=history, self_review=run.self_review)
             self._finish(run, result)
         except RunError as error:
             self._finish(run, RunResult(status="error", summary=str(error)))
@@ -273,11 +274,13 @@ class RunManager:
 
     def _finish(self, run, result):
         run.result = result
-        run.emit("done", result.to_dict())
+        # Remove the clone before the final status is visible, so callers never see a
+        # finished run with a leftover workspace. The stored summary needs the final status.
+        self._cleanup(run)
         run.set_status("cancelled" if result.status == "cancelled" else
                        "failed" if result.status == "error" else "completed")
-        self._cleanup(run)
         self._store(run)
+        run.emit("done", result.to_dict())
 
     def _cleanup(self, run):
         if run.session:
