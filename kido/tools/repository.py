@@ -11,8 +11,16 @@ from pathlib import Path
 from kido.tools.base import BaseTool
 from kido.tools.search import walk_files
 
-LANGUAGES = {".py": "Python", ".js": "JavaScript", ".jsx": "JavaScript", ".ts": "TypeScript", ".tsx": "TypeScript", ".java": "Java", ".go": "Go", ".rs": "Rust", ".c": "C", ".h": "C", ".cpp": "C++", ".cs": "C#", ".rb": "Ruby", ".php": "PHP", ".html": "HTML", ".css": "CSS", ".md": "Markdown", ".json": "JSON", ".toml": "TOML", ".yaml": "YAML", ".yml": "YAML"}
-CODE_EXTENSIONS = {k for k, v in LANGUAGES.items() if v not in {"Markdown", "JSON", "TOML", "YAML", "HTML", "CSS"}}
+LANGUAGES = {".py": "Python", ".js": "JavaScript", ".jsx": "JavaScript", ".ts": "TypeScript", ".tsx": "TypeScript", ".java": "Java", ".go": "Go", ".rs": "Rust", ".c": "C", ".h": "C", ".cpp": "C++", ".cs": "C#", ".rb": "Ruby", ".php": "PHP", ".html": "HTML", ".css": "CSS", ".md": "Markdown", ".json": "JSON", ".toml": "TOML", ".yaml": "YAML", ".yml": "YAML", ".kt": "Kotlin", ".kts": "Kotlin", ".scala": "Scala", ".xml": "XML", ".gradle": "Gradle", ".properties": "Properties", ".sh": "Shell", ".sql": "SQL", ".txt": "Text"}
+SPECIAL_FILES = {"jenkinsfile": "Jenkinsfile", "dockerfile": "Dockerfile", "makefile": "Makefile"}
+
+
+def language_of(file):
+    name = file.name.lower()
+    if name in SPECIAL_FILES or name.startswith(("jenkinsfile.", "dockerfile.")):
+        return SPECIAL_FILES.get(name) or SPECIAL_FILES[name.split(".", 1)[0]]
+    return LANGUAGES.get(file.suffix.lower())
+CODE_EXTENSIONS = {k for k, v in LANGUAGES.items() if v not in {"Markdown", "JSON", "TOML", "YAML", "HTML", "CSS", "XML", "Properties", "Text"}}
 
 
 class RepositoryIndex:
@@ -40,7 +48,8 @@ class RepositoryIndex:
         start = time.perf_counter(); seen = set(); changed = 0
         for file in walk_files(self.workspace):
             rel = file.relative_to(self.workspace.root).as_posix(); seen.add(rel)
-            if file.suffix.lower() not in LANGUAGES or file.stat().st_size > 1_000_000:
+            language = language_of(file)
+            if not language or file.stat().st_size > 1_000_000:
                 continue
             stat = file.stat()
             try: content = file.read_text(encoding="utf-8")
@@ -50,7 +59,7 @@ class RepositoryIndex:
             if not force and row and row == (stat.st_size, stat.st_mtime, digest):
                 continue
             symbols, imports = self._analyze(rel, content)
-            self.db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?)", (rel, LANGUAGES[file.suffix.lower()], stat.st_size, digest, stat.st_mtime, content))
+            self.db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?)", (rel, language, stat.st_size, digest, stat.st_mtime, content))
             self.db.execute("DELETE FROM symbols WHERE path=?", (rel,)); self.db.execute("DELETE FROM imports WHERE path=?", (rel,))
             self.db.executemany("INSERT INTO symbols VALUES(?,?,?,?,?,?)", [(rel,*s) for s in symbols])
             self.db.executemany("INSERT INTO imports VALUES(?,?)", [(rel, x) for x in imports])
@@ -78,10 +87,16 @@ class RepositoryIndex:
                 elif isinstance(node,ast.ImportFrom): imports.append(node.module or "")
         else:
             import re
+            jvm=path.endswith((".java",".kt",".scala",".cs"))
             for i,line in enumerate(text.splitlines(),1):
-                m=re.match(r"\s*(?:export\s+)?(?:async\s+)?(?:function|class|def)\s+(\w+)",line)
-                if m: symbols.append((m.group(1),"class" if "class" in line else "function",i,i,line))
-                m=re.match(r"\s*(?:import|from)\s+([\w./-]+)",line)
+                m=re.match(r"\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|def|interface|enum|struct|trait|type)\s+(\w+)",line)
+                if not m and jvm:
+                    m=re.match(r"\s*(?:@\w+\s+)*(?:(?:public|private|protected|internal|static|final|abstract|sealed|open|data|override|suspend|synchronized)\s+)*(?:class|interface|enum|record|object)\s+(\w+)",line)
+                if m: symbols.append((m.group(1),"class" if re.search(r"\b(class|interface|enum|record|struct|trait|object)\b",line) else "function",i,i,line.strip()[:200]))
+                elif jvm:
+                    m=re.match(r"\s*(?:@\w+\s+)*(?:(?:public|private|protected|static|final|abstract|synchronized|override|suspend)\s+)+(?:<[^>]+>\s*)?[\w<>\[\],.? ]+?\s+(\w+)\s*\([^;]*$",line) or re.match(r"\s*(?:override\s+)?fun\s+(?:<[^>]+>\s*)?(\w+)\s*\(",line)
+                    if m and m.group(1) not in {"if","for","while","switch","catch","return","new"}: symbols.append((m.group(1),"function",i,i,line.strip()[:200]))
+                m=re.match(r"\s*(?:import|from)\s+(?:static\s+)?([\w./-]+)",line)
                 if m: imports.append(m.group(1))
         return symbols, imports
 
@@ -100,16 +115,29 @@ class RepositoryIndex:
             rows=sorted(rows,key=lambda r:sum(r[1].lower().count(t.lower()) for t in terms),reverse=True)[:limit]
         return [{"path":p,"excerpt":s} for p,s in rows]
 
-    def map(self):
-        files=[r[0] for r in self.db.execute("SELECT path FROM files ORDER BY path")]
-        syms=self.db.execute("SELECT path,name,kind,start,end FROM symbols ORDER BY path,start").fetchall()
-        imports=self.db.execute("SELECT path,dependency FROM imports ORDER BY path").fetchall()
-        dirs=sorted({str(Path(p).parent) for p in files})
-        frameworks=[x for x in ("Django","Flask","FastAPI","React","Vue","Express","pytest") if any(x.lower() in p.lower() for p in files)]
-        config=[p for p in files if Path(p).name in {"pyproject.toml","package.json","Cargo.toml","go.mod","requirements.txt"}]
-        tests=[p for p in files if "test" in p.lower()]
-        entries=[p for p in files if Path(p).name in {"__main__.py","main.py","app.py","index.js","index.ts","manage.py"}]
-        return {"observed":{"files":files,"directories":dirs,"symbols":[{"path":p,"name":n,"kind":k,"lines":[a,b]} for p,n,k,a,b in syms],"imports":[{"path":p,"dependency":d} for p,d in imports],"configuration":config,"test_paths":tests,"entry_point_candidates":entries},"inferred":{"framework_candidates":frameworks,"note":"Candidates are inferred from paths; confirm by reading their contents."}}
+    def map(self, path=None, limit=200):
+        """Bounded overview: languages, directories, configuration, tests, entry points and key symbols."""
+        prefix=(path or "").strip("/")
+        rows=self.db.execute("SELECT path,language FROM files ORDER BY path").fetchall()
+        rows=[r for r in rows if not prefix or r[0]==prefix or r[0].startswith(prefix+"/")]
+        files=[r[0] for r in rows]
+        languages={}
+        for _,language in rows: languages[language]=languages.get(language,0)+1
+        directories={}
+        for p in files:
+            parent=str(Path(p).parent).replace("\\","/")
+            directories[parent]=directories.get(parent,0)+1
+        syms=[r for r in self.db.execute("SELECT path,name,kind,start FROM symbols WHERE kind='class' ORDER BY path,start") if r[0] in set(files)]
+        config_names={"pyproject.toml","package.json","cargo.toml","go.mod","requirements.txt","pom.xml","build.gradle","build.gradle.kts","jenkinsfile","dockerfile","docker-compose.yml"}
+        result={"files":len(files),"languages":dict(sorted(languages.items(),key=lambda x:-x[1])),
+                "directories":dict(sorted(directories.items())[:80]),
+                "configuration":[p for p in files if Path(p).name.lower() in config_names][:40],
+                "test_paths":[p for p in files if "test" in p.lower()][:40],
+                "entry_point_candidates":[p for p in files if Path(p).name in {"__main__.py","main.py","app.py","index.js","index.ts","manage.py","server.ts","Main.java","Application.java"}][:20],
+                "classes":[f"{p}:{a} {n}" for p,n,k,a in syms[:limit]]}
+        if len(directories)>80 or len(syms)>limit:
+            result["note"]="Output bounded; pass path to focus on a subdirectory"
+        return result
 
 
 class ContextManager:
@@ -130,13 +158,27 @@ class ContextManager:
         return "\n".join(chunks)+(f"\n[{omitted} relevant files omitted by context budget]" if omitted else "")
 
 
+REPO_TOOL_SPECS={
+    "get_repository_map":("Bounded overview of the indexed repository: languages, directories, configuration, tests, entry points, classes.",{"path":{"type":"string"}}),
+    "search_repository":("Ranked full-text search of the index; returns short excerpts per file.",{"query":{"type":"string"}}),
+    "find_symbol":("Find classes, functions and methods whose name contains the text.",{"name":{"type":"string"}}),
+    "get_symbol_definition":("Source of the first symbol with this exact name (Python: full body; other languages: declaration line).",{"name":{"type":"string"}}),
+    "find_references":("Files that mention a name, with excerpts.",{"name":{"type":"string"}}),
+    "get_dependencies":("Imports declared by one file.",{"path":{"type":"string"}}),
+    "get_file_context":("Line-numbered slice of an indexed file (default 80 lines from start).",{"path":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"}}),
+}
+
+
 class RepoTool(BaseTool):
-    def __init__(self,index,name,description,params): self.index=index; self.name=name; self.description=description; self.parameters={"type":"object","properties":params}
+    def __init__(self,index,name,description=None,params=None):
+        self.index=index; self.name=name
+        spec_description,spec_params=REPO_TOOL_SPECS.get(name,(description,params or {}))
+        self.description=spec_description; self.parameters={"type":"object","properties":spec_params}
     def execute(self,**kwargs):
         name=self.name
-        if name=="get_repository_map": return self.index.map()
+        if name=="get_repository_map": return self.index.map(kwargs.get("path"))
         if name=="search_repository": return self.index.search(kwargs.get("query",""))
-        if name=="find_symbol": return [dict(path=p,name=n,kind=k,start=a,end=b) for p,n,k,a,b in self.index.db.execute("SELECT path,name,kind,start,end FROM symbols WHERE name LIKE ? LIMIT 50",('%'+kwargs.get('name','')+'%',))]
+        if name=="find_symbol": return [dict(path=p,name=n,kind=k,line=a) for p,n,k,a,b in self.index.db.execute("SELECT path,name,kind,start,end FROM symbols WHERE name LIKE ? LIMIT 40",('%'+kwargs.get('name','')+'%',))]
         if name=="get_symbol_definition":
             row=self.index.db.execute("SELECT path,name,kind,start,end,source FROM symbols WHERE name=? LIMIT 1",(kwargs.get("name"),)).fetchone()
             return dict(zip(("path","name","kind","start","end","source"),row)) if row else None
@@ -145,7 +187,7 @@ class RepoTool(BaseTool):
         if name=="get_file_context":
             row=self.index.db.execute("SELECT content FROM files WHERE path=?",(kwargs.get("path",""),)).fetchone()
             if not row:return {"error":"File is not indexed"}
-            content=row[0].splitlines(); start=max(1,int(kwargs.get("start",1))); end=min(len(content),int(kwargs.get("end",start+80)))
+            content=row[0].splitlines(); start=max(1,int(kwargs.get("start") or 1)); end=min(len(content),int(kwargs.get("end") or start+80))
             return {"path":kwargs['path'],"lines":[f"{i}: {content[i-1]}" for i in range(start,end+1)],"truncated":end<len(content)}
 
 

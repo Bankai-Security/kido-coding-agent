@@ -64,72 +64,55 @@ class SearchFilesTool(BaseTool):
         return results
 
 
+BINARY_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".zip", ".gz", ".tar", ".jar", ".war", ".class",
+                   ".so", ".dll", ".exe", ".pyc", ".woff", ".woff2", ".ttf", ".mp4", ".mp3", ".lock"}
+
+
 class SearchCodeTool(BaseTool):
 
     name = "search_code"
 
-    description = "Search source files for a keyword"
+    description = ("Case-insensitive text search across all text files (code, XML, YAML, Jenkinsfile, Dockerfile, ...). "
+                   "Optional glob narrows the files, e.g. *.java or src/**.")
 
     parameters = {
         "type": "object",
         "properties": {
-            "query": {
-                "type": "string",
-                "description": "Text to search for"
-            }
+            "query": {"type": "string", "description": "Text to search for"},
+            "glob": {"type": "string"}
         },
         "required": ["query"]
     }
 
+    MAX_RESULTS = 40
+
     def __init__(self, workspace):
         self.workspace = workspace
 
-    def execute(self, query):
+    def execute(self, query, glob=None):
 
         if not query.strip():
             raise ValueError("Empty search query")
 
+        needle = query.lower()
         results = []
-
-        extensions = {
-            ".py", ".js", ".ts", ".tsx",
-            ".java", ".cpp", ".c", ".h",
-            ".go", ".rs", ".html", ".css",
-            ".json", ".md", ".yaml", ".toml"
-        }
-
         for file in walk_files(self.workspace):
-
-            if file.suffix not in extensions:
+            relative = file.relative_to(self.workspace.root).as_posix()
+            if file.suffix.lower() in BINARY_SUFFIXES:
                 continue
-
+            if glob and not (fnmatch(relative, glob) or fnmatch(file.name, glob)):
+                continue
             try:
-
-                if file.stat().st_size > 1000000:
+                if file.stat().st_size > 1_000_000:
                     continue
-
-                with file.open(
-                    "r",
-                    encoding="utf-8",
-                    errors="replace"
-                ) as f:
-
-                    for number, line in enumerate(f, 1):
-
-                        if query.lower() in line.lower():
-
-                            results.append({
-                                "file": file.relative_to(
-                                    self.workspace.root
-                                ).as_posix(),
-                                "line": number,
-                                "content": line.strip()[:500]
-                            })
-
-                        if len(results) >= 50:
-                            return results
-
+                data = file.read_bytes()
             except OSError:
                 continue
-
+            if b"\0" in data[:4096]:
+                continue
+            for number, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
+                if needle in line.lower():
+                    results.append({"file": relative, "line": number, "content": line.strip()[:200]})
+                    if len(results) >= self.MAX_RESULTS:
+                        return results + [{"note": "Result limit reached; refine the query or add a glob"}]
         return results

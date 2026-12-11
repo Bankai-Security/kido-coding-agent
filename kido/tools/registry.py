@@ -48,15 +48,17 @@ class ToolRegistry:
         )
         schemas = {
             "create_file": ("Propose creating a new file", {"path": {"type": "string"}, "content": {"type": "string"}}, "create_file"),
-            "edit_file": ("Propose precise text replacement", {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "edit_file"),
+            "edit_file": ("Replace text that occurs exactly once; pass edits=[{old_text,new_text},...] to make several replacements in one file at once", {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}, "edits": {"type": "array"}}, "edit_file"),
             "apply_patch": ("Propose applying a unified diff to one file", {"path": {"type": "string"}, "patch": {"type": "string"}}, "apply_patch"),
             "delete_file": ("Propose deleting a file; requires user approval", {"path": {"type": "string"}}, "delete_file"),
         }
         for name, (description, props, operation) in schemas.items():
             self.register(ModificationTool(self.changes, name, description, props, operation))
-        params={"path":{"type":"string"},"name":{"type":"string"},"query":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"}}
         for name in ("get_repository_map","find_symbol","get_symbol_definition","find_references","get_dependencies","get_file_context","search_repository"):
-            self.register(RepoTool(self.index,name,"Search the indexed repository",params))
+            self.register(RepoTool(self.index,name))
+        from kido.tools.project import ProjectTool
+        for name in ProjectTool.SPECS:
+            self.register(ProjectTool(self.workspace,name))
         for name in ("git_status","git_diff","git_log","git_show","git_branch"):
             self.register(GitTool(self.workspace,name))
         self.pipeline_proposals = None

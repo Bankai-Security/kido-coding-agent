@@ -1,8 +1,59 @@
 import json
+import re
 
 
 class ProtocolError(Exception):
     pass
+
+
+FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.S)
+
+
+def _first_json_object(text):
+    """Find the first balanced {...} in text, respecting strings."""
+    start = text.find("{")
+    while start != -1:
+        depth, in_string, escaped = 0, False, False
+        for index in range(start, len(text)):
+            char = text[index]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+            elif char == '"':
+                in_string = True
+            elif char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    candidate = text[start:index + 1]
+                    try:
+                        return json.loads(candidate)
+                    except json.JSONDecodeError:
+                        break
+        start = text.find("{", start + 1)
+    return None
+
+
+def _load(response):
+    """Strict JSON first; then tolerate the usual wrappers models add (code fences, prose, <think> blocks)."""
+    try:
+        return json.loads(response)
+    except (json.JSONDecodeError, TypeError):
+        pass
+    text = re.sub(r"<think>.*?</think>", "", str(response or ""), flags=re.S).strip()
+    for candidate in [m.group(1) for m in FENCE.finditer(text)] + [text]:
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            found = _first_json_object(candidate)
+            if found is not None:
+                return found
+    raise ProtocolError("Invalid JSON response")
 
 
 class AgentProtocol:
@@ -10,21 +61,26 @@ class AgentProtocol:
     @staticmethod
     def parse(response):
 
-        try:
-            data = json.loads(response)
-
-        except json.JSONDecodeError as error:
-            raise ProtocolError("Invalid JSON response") from error
+        data = _load(response)
 
         if not isinstance(data, dict):
             raise ProtocolError("Expected a JSON object")
 
         action = data.get("action")
 
-        if action == "tool":
+        if action in {"tool", "tool_call"}:
 
-            tool = data.get("tool")
-            arguments = data.get("arguments", {})
+            tool = data.get("tool") or data.get("name")
+            arguments = data.get("arguments", data.get("args", {}))
+
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments) if arguments.strip() else {}
+                except json.JSONDecodeError as error:
+                    raise ProtocolError("Invalid tool arguments") from error
+
+            if arguments is None:
+                arguments = {}
 
             if not isinstance(tool, str) or not tool.strip():
                 raise ProtocolError("Invalid tool name")
@@ -34,7 +90,7 @@ class AgentProtocol:
 
             return {
                 "action": "tool",
-                "tool": tool,
+                "tool": tool.strip(),
                 "arguments": arguments
             }
 

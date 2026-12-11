@@ -4,7 +4,9 @@ Kept free of any web framework so it can be tested and reused directly.
 """
 
 import base64
+import json
 import os
+import re
 import queue
 import shutil
 import subprocess
@@ -17,6 +19,7 @@ from urllib.parse import urlparse
 from kido.api import KidoSession, RunResult, resolve_policy, run_task
 
 TERMINAL = {"completed", "failed", "cancelled"}
+RUN_ID = re.compile(r"[0-9a-f]{32}")
 MODES = {"remediation", "interactive", "pipeline"}
 
 
@@ -132,9 +135,39 @@ class Run:
                 "result": self.result.to_dict() if self.result else None}
 
 
+class StoredResult:
+    def __init__(self, data):
+        self.data = data or {}
+        self.changed_files = self.data.get("changed_files", [])
+
+    def to_dict(self):
+        return self.data
+
+
+class StoredRun:
+    """A finished run reloaded from disk after a restart. Read-only."""
+
+    def __init__(self, summary):
+        self._summary = summary
+        self.id, self.mode, self.status = summary["id"], summary["mode"], summary["status"]
+        self.head_sha = summary.get("head_sha")
+        self.result = StoredResult(summary.get("result")) if summary.get("result") else None
+        self.session = None
+        self.approvals = {}
+        self.events = []
+        self.cancel_event = threading.Event()
+        self.updated = summary.get("updated", 0)
+
+    def events_after(self, index):
+        return []
+
+    def summary(self):
+        return {**self._summary, "restored": True}
+
+
 class RunManager:
     def __init__(self, provider_factory, *, allow_local_repos=False, max_active=4, session_ttl=1800,
-                 retention=3600, approval_timeout=900, workdir_root=None):
+                 retention=3600, approval_timeout=900, workdir_root=None, results_dir=None, result_retention=86400):
         self.provider_factory = provider_factory
         self.allow_local_repos = allow_local_repos
         self.max_active = max_active
@@ -144,6 +177,11 @@ class RunManager:
         self.workdir_root = workdir_root
         self.runs = {}
         self.lock = threading.Lock()
+        if results_dir is None:
+            from kido.paths import state_dir
+            results_dir = state_dir("runs")
+        self.results_dir = results_dir
+        self.result_retention = result_retention
         self._stop = threading.Event()
 
     # -- lifecycle -----------------------------------------------------------------
@@ -151,8 +189,32 @@ class RunManager:
     def get(self, run_id):
         run = self.runs.get(run_id)
         if run is None:
+            run = self._load(run_id)
+        if run is None:
             raise RunError(404, "Unknown run")
         return run
+
+    def _result_path(self, run_id):
+        return os.path.join(self.results_dir, f"{run_id}.json")
+
+    def _store(self, run):
+        # Results survive a restart so the caller can still collect them; live runs cannot.
+        try:
+            temporary = self._result_path(run.id) + ".tmp"
+            with open(temporary, "w", encoding="utf-8") as stream:
+                json.dump(run.summary(), stream)
+            os.replace(temporary, self._result_path(run.id))
+        except OSError:
+            pass
+
+    def _load(self, run_id):
+        if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
+            return None
+        try:
+            with open(self._result_path(run_id), encoding="utf-8") as stream:
+                return StoredRun(json.load(stream))
+        except (OSError, ValueError, KeyError):
+            return None
 
     def active_count(self):
         return sum(run.status not in TERMINAL for run in self.runs.values())
@@ -215,6 +277,7 @@ class RunManager:
         run.set_status("cancelled" if result.status == "cancelled" else
                        "failed" if result.status == "error" else "completed")
         self._cleanup(run)
+        self._store(run)
 
     def _cleanup(self, run):
         if run.session:
@@ -302,6 +365,8 @@ class RunManager:
 
     def cancel(self, run_id):
         run = self.get(run_id)
+        if isinstance(run, StoredRun):
+            return run
         run.cancel_event.set()
         if run.mode == "interactive":
             session = run.session
@@ -321,6 +386,13 @@ class RunManager:
                 self.cancel(run.id)
             elif run.status in TERMINAL and now - run.updated > self.retention:
                 self.runs.pop(run.id, None)
+        try:
+            for name in os.listdir(self.results_dir):
+                path = os.path.join(self.results_dir, name)
+                if name.endswith(".json") and now - os.path.getmtime(path) > self.result_retention:
+                    os.unlink(path)
+        except OSError:
+            pass
 
     def start_sweeper(self, interval=60):
         def loop():

@@ -19,8 +19,11 @@ from kido.tools.policy import EditPolicy
 STATUSES = {"completed", "no_change", "escalated", "guard_rejected", "gave_up",
             "budget_exhausted", "cancelled", "error"}
 
+# Hosted models have large windows, but every step resends the conversation, so the
+# history budget and the total-token cap are what bound cost.
 DEFAULT_HEADLESS_BUDGET = {"max_steps": 40, "max_history_turns": 6, "max_observation_length": 12000,
-                           "max_output_tokens": 4096}
+                           "max_output_tokens": 4096, "history_char_budget": 60000, "max_protocol_errors": 3,
+                           "max_total_tokens": 400000, "context_budget": 3000}
 
 
 @dataclass
@@ -99,7 +102,7 @@ def finalize(agent, outcome, *, check_guard=True):
         status = "escalated" if escalation else "no_change"
     return RunResult(status=status, summary=outcome["answer"], changed_files=public_changes(changes),
                      steps=outcome["steps"], escalation=escalation, violations=violations,
-                     usage={"model_calls": agent.model_calls})
+                     usage=agent.usage_report())
 
 
 def run_task(workspace, goal, *, evidence=None, policy=None, provider=None, budget=None, model=None,
@@ -122,12 +125,13 @@ def run_task(workspace, goal, *, evidence=None, policy=None, provider=None, budg
             agent.history = list(history)
         if cancel_event is not None:
             agent.cancel_event = cancel_event
-        outcome = agent.run_structured(goal, on_event, evidence=evidence, clear_cancel=False)
+        outcome = agent.run_structured(goal, on_event, evidence=evidence, clear_cancel=False,
+                                       include_brief=not history)
         return finalize(agent, outcome)
     except Exception as error:  # A provider or IO failure must still produce a result.
         changes = public_changes(collect_changes(agent)) if agent else []
         return RunResult(status="error", summary=f"{type(error).__name__}: {error}", changed_files=changes,
-                         usage={"model_calls": agent.model_calls if agent else 0})
+                         usage=agent.usage_report() if agent else {})
     finally:
         if agent:
             agent.close(purge=True)
@@ -148,8 +152,9 @@ class KidoSession:
                                autonomous=False, trust_workspace=False)
 
     def send(self, message, on_event=None):
+        first_turn = not self.agent.history
         try:
-            outcome = self.agent.run_structured(message, on_event)
+            outcome = self.agent.run_structured(message, on_event, include_brief=first_turn)
         except Exception as error:
             return RunResult(status="error", summary=f"{type(error).__name__}: {error}",
                              changed_files=public_changes(collect_changes(self.agent)))

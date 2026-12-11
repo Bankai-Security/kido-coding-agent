@@ -24,6 +24,7 @@
 
 - [Overview](#overview)
 - [Core Capabilities](#core-capabilities)
+- [Token Efficiency](#token-efficiency)
 - [Architecture](#architecture)
 - [Technology Stack](#technology-stack)
 - [Repository Structure](#repository-structure)
@@ -65,8 +66,18 @@ system.
 ## Core Capabilities
 
 ### 1. Workspace-Scoped Tooling
-- **Read and search:** directory listing, file reads, filename and content search.
-- **Modify:** create, exact-match edit, strict single-file unified patch, and delete.
+- **Read and search:** compact directory tree, directory listing, line-range file reads,
+  filename search, and text search across every text file (code, XML, YAML, Jenkinsfile,
+  Dockerfile) with optional globs.
+- **Project understanding:**
+  - `list_project_dependencies` reads `pom.xml`, `package.json`, `requirements*.txt`,
+    `pyproject.toml`, `go.mod`, Gradle and Cargo manifests and returns versions, scopes and line
+    numbers. Maven `${properties}` are resolved down to the line that defines them.
+  - `get_build_configuration` summarizes Jenkinsfiles (agent, parameters, stages, commands),
+    Dockerfiles (stages, images, ports, entrypoint), GitHub workflows, compose files and Makefiles,
+    with line numbers.
+- **Modify:** create, exact-match edit (several replacements in one call), strict single-file
+  unified patch, and delete.
 - **Repository intelligence:** repository map, symbol lookup and definitions, references,
   dependencies, file context and ranked search.
 - **Read-only Git:** status, diff, log, show and current branch. Kido never runs a Git command
@@ -106,14 +117,31 @@ Change sets that make a build pass by weakening tests are rejected. This covers:
 
 ### 6. Repository Intelligence
 A workspace-specific SQLite index stores paths, languages, content hashes, symbols, imports and
-full-text search data (FTS5 when available). It refreshes incrementally before each request.
-Python is analyzed with `ast`; other languages use a lightweight line-based recognizer.
+full-text search data (FTS5 when available). It covers source code, XML, Gradle, properties, shell
+scripts, Jenkinsfiles and Dockerfiles, and refreshes incrementally before each request. Python is
+analyzed with `ast`. Java, Kotlin, Scala and C# classes and methods, and other languages' symbols,
+use a lightweight line-based recognizer.
 Retrieved context is ranked and kept within a fixed character budget.
 
 ### 7. Sessions and Workflow
 Conversations persist locally and can be named, resumed, exported and deleted. A bounded
 validation coordinator records real command results and caps retries. In interactive mode, each
 command run still requires approval.
+
+---
+
+## Token Efficiency
+
+Each step resends the whole conversation, so Kido keeps that conversation small:
+
+| Technique | Effect |
+| --- | --- |
+| **Repository brief** | Autonomous runs start with one bounded overview: layout, languages, build tooling, Jenkinsfile stages, Dockerfile images, and the dependencies that match the task, with line numbers. Kido can go straight to the edit instead of spending steps exploring. |
+| **Compact tool catalog** | Tools are listed one line each instead of as pretty-printed JSON schemas. This is about 70% smaller for the full tool set. |
+| **Plain-text observations** | File bodies and diffs are passed raw, not JSON-escaped. Oversized output is cut with a hint on how to narrow the request. |
+| **History compaction** | When the conversation passes `history_char_budget`, older tool outputs are replaced with one-line summaries in a single pass. Between passes the start of the conversation stays the same, so provider prompt caching keeps working. |
+| **Targeted reads and edits** | Line-range reads, filtered dependency and search queries, and multi-replacement edits mean fewer and smaller round trips. |
+| **Budgets and accounting** | Real token usage is recorded from the provider, or estimated when the provider reports none. `max_total_tokens` stops a run that reaches its cap. |
 
 ---
 
@@ -263,7 +291,7 @@ endpoint, model or API key.
 | --- | --- | --- |
 | `provider` | `ollama` | `ollama`, `openai-compatible`, `openai`, `openrouter` or `lm-studio` |
 | `model` | `qwen2.5-coder:3b` | Model name passed to the provider |
-| `endpoint` | `http://127.0.0.1:11434` | Provider base URL |
+| `endpoint` | `http://127.0.0.1:11434` | Provider base URL. `host`, `host/v1`, `host/api/v1` and full `/chat/completions` URLs are all accepted |
 | `api_key` | none | Bearer key for OpenAI-compatible endpoints. Set it globally or through `KIDO_API_KEY`, never in project TOML |
 | `context_window` | `8192` | Ollama context window |
 | `temperature` | `0.1` | Sampling temperature |
@@ -271,7 +299,11 @@ endpoint, model or API key.
 | `max_steps` | `10` | Tool-loop steps per turn (headless default: 40) |
 | `max_history_turns` | `3` | Conversation turns kept in context |
 | `max_observation_length` | `6000` | Tool output characters returned to the model |
-| `max_output_tokens` | `1024` | Model output token limit |
+| `max_output_tokens` | `1024` | Model output token limit (headless default: 4096) |
+| `history_char_budget` | `48000` | Conversation size that triggers compaction of older tool outputs (headless default: 60000) |
+| `max_total_tokens` | `0` (no cap) | Total prompt and completion tokens per run (headless default: 400000) |
+| `max_protocol_errors` | `2` | Consecutive malformed model replies before giving up (headless default: 3) |
+| `context_budget` | `6000` | Characters of retrieved code excerpts added to a request (headless default: 3000) |
 | `session_persistence` | `true` | Store conversations locally |
 
 | Environment variable | Purpose |
@@ -300,6 +332,7 @@ result.status          # completed | no_change | escalated | guard_rejected | ga
 result.changed_files   # [{path, op, diff, content, before_sha}]
 result.escalation      # proposed CI pipeline change, if any
 result.violations      # test-integrity guard findings
+result.usage           # model_calls, prompt_tokens, completion_tokens, total_tokens, estimated
 ```
 
 `KidoSession` provides the multi-turn equivalent for interactive interfaces. It routes each edit
@@ -327,12 +360,16 @@ Every endpoint except health requires `Authorization: Bearer <token>`.
 | `POST` | `/v1/runs/{id}/approvals` | `{change_id, decision: approve \| reject \| session}` |
 | `POST` | `/v1/runs/{id}/cancel` | Stop a run or close a session |
 
+Finished results are saved under `KIDO_STATE_DIR` for 24 hours, so a caller can still collect
+them after the service restarts. Runs that were still in progress when the service stopped are
+lost and should be started again.
+
 A container image is available through the included `Dockerfile`:
 
 ```bash
 docker build -t kido .
 docker run -e KIDO_SERVICE_TOKEN=... -e KIDO_PROVIDER=openrouter \
-  -e KIDO_ENDPOINT=https://openrouter.ai/api -e KIDO_MODEL=... -e KIDO_API_KEY=... \
+  -e KIDO_ENDPOINT=https://openrouter.ai/api/v1 -e KIDO_MODEL=... -e KIDO_API_KEY=... \
   -p 8765:8765 kido
 ```
 

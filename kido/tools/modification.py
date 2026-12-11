@@ -96,16 +96,24 @@ class ModificationTool(BaseTool):
         self.parameters = {"type": "object", "properties": properties, "required": ["path"]}
         self.operation = operation
 
-    def execute(self, path, content=None, old_text=None, new_text=None, patch=None):
+    def execute(self, path, content=None, old_text=None, new_text=None, patch=None, edits=None):
         target = self.changes.workspace.check_modifiable(path)
         old = target.read_text(encoding="utf-8") if target.exists() else ""
         if self.operation == "create_file":
             if target.exists(): raise FileExistsError(path)
             new = content or ""
         elif self.operation == "edit_file":
-            if not old_text or old_text not in old: raise ValueError("Existing text not found")
-            if old.count(old_text) != 1: raise ValueError("Existing text must match exactly once")
-            new = old.replace(old_text, new_text or "", 1)
+            replacements = edits if edits else [{"old_text": old_text, "new_text": new_text}]
+            if not isinstance(replacements, list):
+                raise ValueError("edits must be a list of {old_text, new_text}")
+            new = old
+            for number, item in enumerate(replacements, 1):
+                if not isinstance(item, dict):
+                    raise ValueError(f"Edit {number} must be an object")
+                find, replace = item.get("old_text"), item.get("new_text") or ""
+                if not find or find not in new: raise ValueError(f"Edit {number}: existing text not found")
+                if new.count(find) != 1: raise ValueError(f"Edit {number}: existing text must match exactly once")
+                new = new.replace(find, replace, 1)
         elif self.operation == "delete_file":
             if not target.is_file(): raise FileNotFoundError(path)
             new = ""

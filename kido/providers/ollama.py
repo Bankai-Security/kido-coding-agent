@@ -21,6 +21,7 @@ class OllamaProvider(ModelProvider):
         self.timeout = timeout or config["timeout"] or MODEL_TIMEOUT
         self.context_window = context_window or config["context_window"] or CONTEXT_WINDOW
         self.temperature = temperature
+        self.last_usage = None
 
     def chat(self, messages, structured=False, stream=False, on_chunk=None):
 
@@ -41,7 +42,9 @@ class OllamaProvider(ModelProvider):
         if not stream:
             response = httpx.post(f"{self.base_url}/api/chat",json=payload,timeout=self.timeout)
             response.raise_for_status()
-            return response.json()["message"]["content"]
+            body=response.json()
+            self.last_usage=_usage(body)
+            return body["message"]["content"]
         pieces=[]
         with httpx.stream("POST",f"{self.base_url}/api/chat",json=payload,timeout=self.timeout) as response:
             response.raise_for_status()
@@ -51,7 +54,9 @@ class OllamaProvider(ModelProvider):
                 piece=item.get("message",{}).get("content","")
                 pieces.append(piece)
                 if on_chunk and piece: on_chunk(piece)
-                if item.get("done"): break
+                if item.get("done"):
+                    self.last_usage=_usage(item)
+                    break
         return "".join(pieces)
 
     def detect(self):
@@ -62,3 +67,9 @@ class OllamaProvider(ModelProvider):
             return {"available":True,"model_installed":self.model in names,"models":names,"capabilities":dict(self.capabilities)}
         except (httpx.HTTPError,ValueError) as error:
             return {"available":False,"error":str(error),"capabilities":dict(self.capabilities)}
+
+
+def _usage(item):
+    if "prompt_eval_count" not in item and "eval_count" not in item:
+        return None
+    return {"prompt_tokens": item.get("prompt_eval_count", 0), "completion_tokens": item.get("eval_count", 0)}

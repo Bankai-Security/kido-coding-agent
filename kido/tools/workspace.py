@@ -78,18 +78,30 @@ class Workspace:
             return True
         return self.git_ignored(relative.as_posix())
 
-    def git_ignored(self, relative_path):
-        import fnmatch
+    def _ignore_rules(self):
+        # Parsed once per .gitignore change; this runs for every path a walk visits.
         ignore_file = self.root / ".gitignore"
-        if not ignore_file.is_file():
-            return False
-        ignored = False
+        try:
+            stamp = ignore_file.stat().st_mtime_ns
+        except OSError:
+            return []
+        cached = getattr(self, "_ignore_cache", None)
+        if cached and cached[0] == stamp:
+            return cached[1]
+        rules = []
         for raw in ignore_file.read_text(encoding="utf-8", errors="replace").splitlines():
             rule = raw.strip()
             if not rule or rule.startswith("#"):
                 continue
             negate = rule.startswith("!")
-            rule = rule.lstrip("!").lstrip("/")
+            rules.append((negate, rule.lstrip("!").lstrip("/").rstrip("/") or rule))
+        self._ignore_cache = (stamp, rules)
+        return rules
+
+    def git_ignored(self, relative_path):
+        import fnmatch
+        ignored = False
+        for negate, rule in self._ignore_rules():
             if fnmatch.fnmatch(relative_path, rule) or any(fnmatch.fnmatch(p, rule) for p in Path(relative_path).parts):
                 ignored = not negate
         return ignored

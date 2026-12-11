@@ -51,9 +51,11 @@ class ServerTests(unittest.TestCase):
         git(self.origin, "add", ".")
         git(self.origin, "commit", "-q", "-m", "init")
         self.sha = git(self.origin, "rev-parse", "HEAD")
+        self.results = str(Path(self.temp.name) / "results")
+        os.makedirs(self.results)
         self.scripts = []
         self.app = create_app(TOKEN, provider_factory=lambda model: ScriptedProvider(self.scripts.pop(0)),
-                              allow_local_repos=True, approval_timeout=5)
+                              allow_local_repos=True, approval_timeout=5, results_dir=self.results)
         self.client = TestClient(self.app)
 
     def tearDown(self):
@@ -95,7 +97,7 @@ class ServerTests(unittest.TestCase):
         bad = self.client.post("/v1/runs", json={"mode": "remediation", "repo": {"clone_url": str(self.origin), "sha": self.sha}}, headers=AUTH)
         self.assertEqual(bad.status_code, 400)
         self.assertIn("goal", bad.json()["error"])
-        local_only = create_app(TOKEN, provider_factory=lambda model: None)
+        local_only = create_app(TOKEN, provider_factory=lambda model: None, results_dir=self.results)
         with TestClient(local_only) as client:
             refused = client.post("/v1/runs", json={"repo": {"clone_url": "file:///etc", "sha": "a"}, "goal": "x"},
                                   headers=AUTH)
@@ -130,6 +132,19 @@ class ServerTests(unittest.TestCase):
         result = self.client.get(f"/v1/runs/{run_id}/result", headers=AUTH).json()["result"]
         self.assertEqual(result["status"], "escalated")
         self.assertEqual(result["escalation"]["path"], "Jenkinsfile")
+
+    def test_result_survives_restart(self):
+        self.scripts.append([tool("edit_file", path="pom.xml", old_text="2.14.1", new_text="2.17.1"), final("Bumped")])
+        run_id = self.start()
+        self.wait_for(run_id, lambda s: s["status"] == "completed")
+        restarted = create_app(TOKEN, provider_factory=lambda model: None, results_dir=self.results)
+        with TestClient(restarted) as client:
+            summary = client.get(f"/v1/runs/{run_id}", headers=AUTH).json()
+            self.assertTrue(summary["restored"])
+            result = client.get(f"/v1/runs/{run_id}/result", headers=AUTH).json()
+            self.assertEqual(result["changed_files"][0]["path"], "pom.xml")
+            self.assertEqual(client.get("/v1/runs/" + "f" * 32, headers=AUTH).status_code, 404)
+            self.assertEqual(client.get("/v1/runs/../../etc", headers=AUTH).status_code, 404)
 
     def test_bad_sha_fails_cleanly(self):
         run_id = self.start(repo={"clone_url": str(self.origin), "sha": "0" * 40})
