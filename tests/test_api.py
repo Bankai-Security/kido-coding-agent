@@ -78,15 +78,37 @@ class RunTaskTests(unittest.TestCase):
         self.assertIn("CVE-2021-44228", prompt)
 
     def test_no_change_when_agent_edits_nothing(self):
-        result, _ = self.run_script([final("Nothing to do")])
+        result, _ = self.run_script([final("Nothing to do"), final("NO_CHANGE: the build failure is a Jenkins agent problem")])
         self.assertEqual(result.status, "no_change")
         self.assertEqual(result.changed_files, [])
+        self.assertEqual(result.summary, "the build failure is a Jenkins agent problem")
+
+    def test_a_plan_without_an_edit_is_sent_back_once(self):
+        # The model stops mid-way with a plan; asked again, it applies the fix.
+        result, provider = self.run_script([
+            final("The fix is to bump log4j-core. The minimal, safe change that keeps"),
+            tool("edit_file", path="pom.xml", old_text="2.14.1", new_text="2.17.1"),
+            final("Bumped log4j-core to 2.17.1"),
+        ])
+        self.assertEqual(result.status, "completed")
+        self.assertEqual([c["path"] for c in result.changed_files], ["pom.xml"])
+        self.assertIn("Describing a fix does not apply it", provider.requests[1][-1]["content"])
+
+    def test_an_explicit_no_change_ends_the_run_at_once(self):
+        result, provider = self.run_script([final("NO_CHANGE: the registry credentials are wrong")])
+        self.assertEqual((result.status, result.summary), ("no_change", "the registry credentials are wrong"))
+        self.assertEqual(len(provider.requests), 1)
+
+    def test_the_model_is_asked_only_once(self):
+        result, provider = self.run_script([final("Plan A"), final("Plan B")])
+        self.assertEqual((result.status, result.summary), ("no_change", "Plan B"))
+        self.assertEqual(len(provider.requests), 2)
 
     def test_edits_that_cancel_out_are_not_reported(self):
         result, _ = self.run_script([
             tool("edit_file", path="pom.xml", old_text="2.14.1", new_text="2.17.1"),
             tool("edit_file", path="pom.xml", old_text="2.17.1", new_text="2.14.1"),
-            final(),
+            final(), final(),
         ])
         self.assertEqual(result.status, "no_change")
 
@@ -105,14 +127,14 @@ class RunTaskTests(unittest.TestCase):
     def test_propose_rejects_non_pipeline_files(self):
         result, provider = self.run_script([
             tool("propose_pipeline_change", path="pom.xml", content="x", reason="nope"),
-            final(),
+            final(), final(),
         ])
         self.assertIsNone(result.escalation)
         observation = provider.requests[1][-1]["content"]
         self.assertIn("Only CI pipeline files", observation)
 
     def test_secrets_stay_protected(self):
-        result, _ = self.run_script([tool("edit_file", path=".env", old_text="1", new_text="2"), final()])
+        result, _ = self.run_script([tool("edit_file", path=".env", old_text="1", new_text="2"), final(), final()])
         self.assertEqual((self.root / ".env").read_text(encoding="utf-8"), "SECRET=1")
         self.assertEqual(result.status, "no_change")
 

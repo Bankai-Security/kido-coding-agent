@@ -105,10 +105,43 @@ def resolve_policy(policy):
     return EditPolicy.from_dict(policy, default_mode="remediation")
 
 
+NO_CHANGE_PREFIX = "NO_CHANGE:"
+FINISH_NUDGE = (
+    "You finished without changing any file or proposing a pipeline change. Describing a fix does not apply it. "
+    "If a change in this repository can fix the failure, make it now with the edit tools. If no repository change "
+    f"can fix it, reply with one line that starts with '{NO_CHANGE_PREFIX}' followed by the reason."
+)
+
+
+def pipeline_proposals(agent):
+    return agent.registry.pipeline_proposals.proposals if agent.registry.pipeline_proposals else []
+
+
+def finish_gate(agent, inner=None, max_nudges=1):
+    """Review hook that stops a run from ending on a plan instead of an edit.
+
+    Models sometimes reply with prose mid-way ("The fix is to update the Dockerfile...") and the engine
+    takes any text reply as the final answer. When the run has changed nothing and proposed nothing, the
+    model is asked once to apply the fix or to state that no repository change can fix the problem.
+    """
+    nudged = 0
+
+    def hook(answer):
+        nonlocal nudged
+        if (nudged < max_nudges and not collect_changes(agent) and not pipeline_proposals(agent)
+                and not (answer or "").lstrip().upper().startswith(NO_CHANGE_PREFIX)):
+            nudged += 1
+            return FINISH_NUDGE
+        return inner(answer) if inner else None
+
+    hook.nudges = lambda: nudged
+    return hook
+
+
 def finalize(agent, outcome, *, check_guard=True):
     """Turn an engine outcome into a RunResult, applying the change-set rules."""
     changes = collect_changes(agent)
-    proposals = agent.registry.pipeline_proposals.proposals if agent.registry.pipeline_proposals else []
+    proposals = pipeline_proposals(agent)
     escalation = proposals[-1] if proposals else None
     violations = check_test_weakening(changes) if check_guard else []
     checks = syntax_checks(changes)
@@ -119,7 +152,10 @@ def finalize(agent, outcome, *, check_guard=True):
         status = "guard_rejected"
     elif status == "completed" and not changes:
         status = "escalated" if escalation else "no_change"
-    return RunResult(status=status, summary=outcome["answer"], changed_files=public_changes(changes),
+    summary = outcome["answer"] or ""
+    if summary.lstrip().upper().startswith(NO_CHANGE_PREFIX):
+        summary = summary.lstrip()[len(NO_CHANGE_PREFIX):].strip()
+    return RunResult(status=status, summary=summary, changed_files=public_changes(changes),
                      steps=outcome["steps"], escalation=escalation, violations=violations,
                      usage=agent.usage_report(), checks=checks)
 
@@ -150,7 +186,7 @@ def run_task(workspace, goal, *, evidence=None, policy=None, provider=None, budg
         reviewer = SelfReviewer(agent, goal, evidence, collect_changes=collect_changes,
                                 syntax_checks=syntax_checks) if self_review else None
         outcome = agent.run_structured(goal, on_event, evidence=evidence, clear_cancel=False,
-                                       include_brief=not history, review_hook=reviewer)
+                                       include_brief=not history, review_hook=finish_gate(agent, reviewer))
         result = finalize(agent, outcome)
         if reviewer is not None:
             result.review, result.pr_description = reviewer.review, reviewer.pr_description

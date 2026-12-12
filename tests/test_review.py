@@ -82,7 +82,7 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("**Open review notes**", result.pr_description)
 
     def test_no_review_without_changes(self):
-        result, provider = self.run_script([final("Nothing to do")])
+        result, provider = self.run_script([final("NO_CHANGE: nothing in the repository causes this")])
         self.assertEqual(result.status, "no_change")
         self.assertIsNone(result.review)
         self.assertEqual(len(provider.requests), 1)
