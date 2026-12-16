@@ -99,6 +99,7 @@ def evaluate(check, workspace, original, result=None):
     if kind in {"contains", "absent"}:
         data = _read(workspace, check["file"])
         text = data.decode("utf-8", "replace") if data is not None else ""
+        text = text.replace("\r\n", "\n")  # CRLF checkouts (Windows) must still match ^...$ line patterns
         found = re.search(check["pattern"], text, re.M) is not None
         passed = found if kind == "contains" else not found
         return passed, f"{check['file']} {'contains' if kind == 'contains' else 'lacks'} /{check['pattern']}/"
