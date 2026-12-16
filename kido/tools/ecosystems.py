@@ -7,7 +7,10 @@ and build.sbt are code, so only their literal declarations are read).
 
 import json
 import re
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 import xml.etree.ElementTree as ElementTree
 
 
