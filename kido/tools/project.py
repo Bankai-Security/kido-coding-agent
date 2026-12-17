@@ -7,7 +7,10 @@ can go straight to an edit instead of reading whole files.
 import json
 import os
 import re
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path, PurePosixPath
 
