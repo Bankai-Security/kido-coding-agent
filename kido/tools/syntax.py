@@ -8,7 +8,10 @@ findings are returned as warnings for the model to fix.
 import ast
 import json
 import re
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 import xml.etree.ElementTree as ElementTree
 from pathlib import PurePosixPath
 

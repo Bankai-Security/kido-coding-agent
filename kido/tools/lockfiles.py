@@ -7,7 +7,10 @@ return ``"paths": []`` plus ``resolved_versions`` and a ``direct`` flag when the
 
 import json
 import re
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 from collections import deque
 
 MAX_PATHS = 5
