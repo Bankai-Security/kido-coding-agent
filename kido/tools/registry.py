@@ -48,7 +48,7 @@ class ToolRegistry:
         )
         schemas = {
             "create_file": ("Propose creating a new file", {"path": {"type": "string"}, "content": {"type": "string"}}, "create_file"),
-            "edit_file": ("Replace text that occurs exactly once; pass edits=[{old_text,new_text},...] to make several replacements in one file at once", {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}, "edits": {"type": "array"}}, "edit_file"),
+            "edit_file": ("Replace old_text (required: lines copied exactly from the file, occurring once) with new_text. To add code, use the lines it should follow as old_text and repeat them at the start of new_text. Pass edits=[{old_text,new_text},...] for several replacements in one file", {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}, "edits": {"type": "array"}}, "edit_file"),
             "apply_patch": ("Propose applying a unified diff to one file", {"path": {"type": "string"}, "patch": {"type": "string"}}, "apply_patch"),
             "delete_file": ("Propose deleting a file; requires user approval", {"path": {"type": "string"}}, "delete_file"),
         }

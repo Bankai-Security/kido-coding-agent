@@ -90,6 +90,72 @@ class ChangeManager:
         return {"status": "applied", "path": path, "operation": "undo"}
 
 
+EDIT_USAGE = ("edit_file replaces old_text, an exact copy of lines in the file that occurs once, with new_text. "
+              "To add new code, set old_text to the existing lines it should follow (for example the end of the "
+              "previous method) and new_text to those same lines followed by the new code.")
+
+
+def _match_lines(text, find, limit=6):
+    lines, start = [], 0
+    while len(lines) < limit:
+        at = text.find(find, start)
+        if at < 0:
+            break
+        lines.append(str(text.count("\n", 0, at) + 1))
+        start = at + 1
+    return ", ".join(lines)
+
+
+def describe_miss(text, find, path, workspace=None):
+    """Why old_text did not match, with the file's real text where it probably was.
+
+    Small models often get the indentation wrong (tabs for spaces), drop a line, or aim at the wrong
+    file. Showing the exact lines lets the next call copy them; nothing is applied on a guess."""
+    want = [line.strip() for line in find.strip("\n").splitlines()]
+    have = text.splitlines()
+    stripped = [line.strip() for line in have]
+    span = len(want)
+    hints = []
+    exact = [i for i in range(len(have) - span + 1) if stripped[i:i + span] == want]
+    if exact:
+        start = exact[0]
+        snippet = "\n".join(have[start:start + span])
+        hints.append(f"The same lines exist at line {start + 1} with different indentation or spacing; "
+                     f"copy them exactly (spaces, not tabs, if the file uses spaces):\n{snippet}")
+    else:
+        anchor = next((line for line in want if len(line) > 3), want[0] if want else "")
+        close = difflib.get_close_matches(anchor, stripped, n=2, cutoff=0.6) if anchor else []
+        for candidate in close:
+            start = stripped.index(candidate)
+            snippet = "\n".join(have[max(0, start - 1):start + max(span, 2) + 1])
+            hints.append(f"Closest text, near line {start + 1}:\n{snippet}")
+        if workspace is not None and find.strip():
+            elsewhere = _files_containing(workspace, find.strip(), path)
+            if elsewhere:
+                hints.append("That text does occur in: " + ", ".join(elsewhere) + ". Edit that file instead?")
+        if not hints:
+            hints.append("Read the file around the code you want to change and copy old_text from it exactly.")
+    return " ".join(hints)
+
+
+def _files_containing(workspace, needle, skip, limit=3):
+    from kido.tools.search import walk_files
+    found = []
+    for file in walk_files(workspace):
+        relative = file.relative_to(workspace.root).as_posix()
+        if relative == str(skip).replace("\\", "/"):
+            continue
+        try:
+            if file.stat().st_size > 1_000_000 or needle not in file.read_text(encoding="utf-8", errors="ignore"):
+                continue
+        except OSError:
+            continue
+        found.append(relative)
+        if len(found) >= limit:
+            break
+    return found
+
+
 class ModificationTool(BaseTool):
     def __init__(self, changes, name, description, properties, operation):
         self.changes, self.name, self.description = changes, name, description
@@ -111,8 +177,15 @@ class ModificationTool(BaseTool):
                 if not isinstance(item, dict):
                     raise ValueError(f"Edit {number} must be an object")
                 find, replace = item.get("old_text"), item.get("new_text") or ""
-                if not find or find not in new: raise ValueError(f"Edit {number}: existing text not found")
-                if new.count(find) != 1: raise ValueError(f"Edit {number}: existing text must match exactly once")
+                if not find:
+                    raise ValueError(f"Edit {number}: old_text is missing. " + EDIT_USAGE)
+                if find not in new:
+                    raise ValueError(f"Edit {number}: old_text was not found in {path}. "
+                                     + describe_miss(new, find, path, self.changes.workspace))
+                if new.count(find) != 1:
+                    raise ValueError(f"Edit {number}: old_text matches {new.count(find)} places in {path} "
+                                     f"(lines {_match_lines(new, find)}). Include enough surrounding lines "
+                                     "in old_text to match exactly one place.")
                 new = new.replace(find, replace, 1)
         elif self.operation == "delete_file":
             if not target.is_file(): raise FileNotFoundError(path)

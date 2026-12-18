@@ -85,6 +85,7 @@ class SearchCodeTool(BaseTool):
     }
 
     MAX_RESULTS = 40
+    TOP_FILES = 8
 
     def __init__(self, workspace):
         self.workspace = workspace
@@ -96,12 +97,15 @@ class SearchCodeTool(BaseTool):
 
         needle = query.lower()
         results = []
+        counts, named, total = {}, [], 0
         for file in walk_files(self.workspace):
             relative = file.relative_to(self.workspace.root).as_posix()
             if file.suffix.lower() in BINARY_SUFFIXES:
                 continue
             if glob and not (fnmatch(relative, glob) or fnmatch(file.name, glob)):
                 continue
+            if needle in file.name.lower():
+                named.append(relative)
             try:
                 if file.stat().st_size > 1_000_000:
                     continue
@@ -112,7 +116,16 @@ class SearchCodeTool(BaseTool):
                 continue
             for number, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
                 if needle in line.lower():
-                    results.append({"file": relative, "line": number, "content": line.strip()[:200]})
-                    if len(results) >= self.MAX_RESULTS:
-                        return results + [{"note": "Result limit reached; refine the query or add a glob"}]
+                    total += 1
+                    counts[relative] = counts.get(relative, 0) + 1
+                    if len(results) < self.MAX_RESULTS:
+                        results.append({"file": relative, "line": number, "content": line.strip()[:200]})
+        if total > len(results):
+            # Matches are listed in file order, so a common word fills the limit with whichever files
+            # come first. Say where the matches concentrate, so the next step can go there directly.
+            ranked = sorted(counts, key=lambda path: (-counts[path], path))[:self.TOP_FILES]
+            results.append({"note": f"Result limit reached: showing {len(results)} of {total} matches in "
+                                    f"{len(counts)} files. Refine the query or add a glob, or read the files below.",
+                            "files_with_most_matches": [f"{path} ({counts[path]})" for path in ranked],
+                            "files_named_like_query": sorted(named, key=len)[:self.TOP_FILES]})
         return results

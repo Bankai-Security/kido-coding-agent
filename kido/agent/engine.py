@@ -20,6 +20,10 @@ from kido.agent.context import (build_repo_brief, compact_history, estimate_toke
 
 WRITE_TOOLS = {"create_file", "edit_file", "apply_patch", "delete_file"}
 _GAVE_UP = object()
+# Consecutive repeats of tool calls already made before a run is stopped as stuck. Each repeat
+# first gets a redirect naming concrete next steps; a model that still repeats is not progressing.
+MAX_CONSECUTIVE_REPEATS = 3
+READ_TOOLS = {"read_file", "get_file_context", "list_directory"}
 BUDGET_KEYS = ("max_steps", "max_history_turns", "max_observation_length", "history_char_budget",
                "max_protocol_errors", "max_total_tokens", "context_budget")
 
@@ -144,7 +148,7 @@ class KidoAgent:
             *self.history,
             {"role": "user", "content": self.build_prompt(prompt, evidence, include_brief)},
         ]
-        state = {"executed": set(), "index": {}, "protocol_errors": 0}
+        state = {"executed": set(), "index": {}, "protocol_errors": 0, "results": {}, "repeats": 0}
         max_steps = self.budget["max_steps"]
         token_budget = self.budget["max_total_tokens"]
 
@@ -176,6 +180,9 @@ class KidoAgent:
                 self.emit(callback, "error", {"message": f"Native tool calling unavailable ({error}); using JSON protocol"})
                 continue
 
+            if state["repeats"] >= MAX_CONSECUTIVE_REPEATS:
+                return outcome("gave_up", "Stopped: the model kept repeating tool calls it had already made "
+                                          f"({state['repeats']} in a row) instead of making progress.", step)
             if final is _GAVE_UP:
                 return outcome("gave_up", "Unable to continue: the model returned repeated invalid responses.", step)
             if final is None:
@@ -210,7 +217,7 @@ class KidoAgent:
         self.record_usage(messages, raw_response)
         messages.append({"role": "assistant", "content": raw_response})
         try:
-            decision = AgentProtocol.parse(raw_response)
+            decision = AgentProtocol.parse(raw_response, tool_names=set(self.registry.tools))
         except ProtocolError as error:
             return self._protocol_error(messages, state, callback, f"Protocol error: {error}. Return a valid JSON action.", error)
         state["protocol_errors"] = 0
@@ -270,7 +277,15 @@ class KidoAgent:
     def _execute(self, tool_name, arguments, state, callback):
         signature = json.dumps({"tool": tool_name, "arguments": arguments}, sort_keys=True)
         if signature in state["executed"]:
-            return {"success": False, "error": "Identical tool call already executed. Choose another action or finish."}, signature
+            # Reported like any failed call, so trajectories and metrics show a model stuck in a loop.
+            state["repeats"] += 1
+            self.emit(callback, "tool_call", {"tool": tool_name, "arguments": _summarize_arguments(arguments),
+                                              "repeated": True})
+            error = repeat_redirect(tool_name, arguments, state["results"].get(signature), state["repeats"],
+                                    MAX_CONSECUTIVE_REPEATS)
+            self.emit(callback, "tool_result", {"tool": tool_name, "success": False, "error": error[:300]})
+            return {"success": False, "error": error}, signature
+        state["repeats"] = 0
         state["executed"].add(signature)
         self.emit(callback, "tool_call", {"tool": tool_name, "arguments": _summarize_arguments(arguments)})
         if tool_name in WRITE_TOOLS and self.mode != "agent":
@@ -279,6 +294,7 @@ class KidoAgent:
             result = self.registry.execute(tool_name, arguments)
         self.emit(callback, "tool_result", {"tool": tool_name, "success": result["success"],
                                             **({"error": result["error"]} if "error" in result else {})})
+        state["results"][signature] = result
         applied = result.get("result") if isinstance(result.get("result"), dict) else {}
         if tool_name in WRITE_TOOLS and applied.get("status") == "applied":
             self.emit(callback, "diff", {"path": applied.get("path"), "diff": applied.get("diff", "")})
@@ -315,6 +331,42 @@ class KidoAgent:
     def cancel(self):
         self.cancel_event.set()
         self.registry.command_runner.cancel()
+
+
+def _candidate_files(result):
+    """Files an earlier result pointed at, most promising first (for a repeat redirect)."""
+    payload = (result or {}).get("result")
+    found = []
+    if isinstance(payload, list):
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            for entry in item.get("files_named_like_query", []) + item.get("files_with_most_matches", []):
+                found.append(str(entry).split(" (")[0])
+        for item in payload:
+            if isinstance(item, dict) and isinstance(item.get("file") or item.get("path"), str):
+                found.append(item.get("file") or item.get("path"))
+    elif isinstance(payload, dict) and isinstance(payload.get("path"), str):
+        found.append(payload["path"])
+    return list(dict.fromkeys(found))[:6]
+
+
+def repeat_redirect(tool, arguments, earlier, repeats, limit):
+    """What a repeated call gets back: not just "no", but where to go next."""
+    lines = [f"This exact {tool} call was already executed; repeating it returns nothing new. "
+             "Its result is earlier in this conversation."]
+    if earlier and not earlier.get("success") and earlier.get("error"):
+        # The call failed the first time; it fails the same way again. Repeat why.
+        lines.append(f"It failed with: {str(earlier['error'])[:600]}")
+    files = [] if tool in READ_TOOLS else _candidate_files(earlier)
+    if files:
+        lines.append("It pointed at: " + ", ".join(files) + ". Read the most relevant one with read_file "
+                     "(or get_file_context) next.")
+    lines.append("Choose a different action: read a file, search for a more specific term (a function or class "
+                 "name from the issue) or with a narrower glob, edit a file, or finish with a final answer.")
+    if repeats >= limit - 1:
+        lines.append(f"This is repeat {repeats} in a row: one more repeated call ends the run.")
+    return " ".join(lines)
 
 
 def _summarize_arguments(arguments):
