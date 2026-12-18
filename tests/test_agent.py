@@ -142,6 +142,18 @@ class TestAgent(unittest.TestCase):
                 '{"action": "invalid"}'
             )
 
+    def test_tool_named_in_action_is_accepted_for_registered_tools(self):
+
+        decision = AgentProtocol.parse('{"action": "search_code", "query": "latex", "glob": "*.py"}',
+                                       tool_names={"search_code"})
+        self.assertEqual(decision, {"action": "tool", "tool": "search_code",
+                                    "arguments": {"query": "latex", "glob": "*.py"}})
+        with self.assertRaises(ProtocolError):
+            AgentProtocol.parse('{"action": "search_code", "query": "x"}')  # No registry: not guessed.
+        with self.assertRaises(ProtocolError):
+            AgentProtocol.parse('{"action": "rm_rf"}', tool_names={"search_code"})
+        self.assertEqual(AgentProtocol.parse('{"action": "finish", "answer": "ok"}')["action"], "final")
+
     def test_protocol_recovery(self):
 
         provider = MockProvider([
@@ -201,13 +213,15 @@ class TestAgent(unittest.TestCase):
 
         from kido.config import MAX_AGENT_STEPS
 
+        # Distinct calls: identical repeats are stopped earlier (see test_agent_recovery.RepeatLoopTests).
         provider = MockProvider([
             json.dumps({
                 "action": "tool",
-                "tool": "list_directory",
-                "arguments": {}
+                "tool": "search_code",
+                "arguments": {"query": f"term{step}"}
             })
-        ] * MAX_AGENT_STEPS)
+            for step in range(MAX_AGENT_STEPS)
+        ])
 
         agent = KidoAgent(
             root=self.root,

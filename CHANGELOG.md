@@ -1,6 +1,16 @@
 # Changelog
 
 ## Unreleased
+- Recovery when the model gets stuck:
+  - `edit_file` failures say what to do next. A missing `old_text` explains how to add code; text
+    that differs only in indentation is shown as it really appears, with its line; text found in
+    another file names that file; an ambiguous match lists its lines. Nothing is applied on a guess.
+  - A repeated identical tool call gets a redirect (and, if it failed, its original error) instead
+    of a bare refusal; three repeats in a row end the run as `gave_up` instead of using up the budget.
+    Repeats appear in the event stream as failed tool calls.
+  - `search_code` reports where matches concentrate when it hits its result limit.
+  - The JSON protocol accepts a registered tool's name in `action`
+    (`{"action": "read_file", "path": ...}`), and `finish`/`done` for `final`.
 - Hosting:
   - `kido serve` listens on `PORT`/`KIDO_PORT` and `KIDO_HOST`, and fills in the OpenRouter or OpenAI
     endpoint when none is set.

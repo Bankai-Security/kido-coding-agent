@@ -56,10 +56,16 @@ def _load(response):
     raise ProtocolError("Invalid JSON response")
 
 
+FINAL_SYNONYMS = {"final", "finish", "done", "answer", "final_answer"}
+
+
 class AgentProtocol:
 
     @staticmethod
-    def parse(response):
+    def parse(response, tool_names=None):
+        """``tool_names``: registered tools. Small local models often name the tool in ``action``
+        and put its arguments beside it ({"action": "read_file", "path": "a.py"}); that shape is
+        accepted for a registered tool name only."""
 
         data = _load(response)
 
@@ -68,10 +74,20 @@ class AgentProtocol:
 
         action = data.get("action")
 
-        if action in {"tool", "tool_call"}:
+        if action in FINAL_SYNONYMS and "answer" in data:
+            action = "final"
 
-            tool = data.get("tool") or data.get("name")
-            arguments = data.get("arguments", data.get("args", {}))
+        shorthand = isinstance(action, str) and tool_names is not None and action.strip() in tool_names
+        if action in {"tool", "tool_call"} or shorthand:
+
+            if shorthand:
+                tool = action.strip()
+                arguments = data.get("arguments", data.get("args"))
+                if arguments is None:
+                    arguments = {k: v for k, v in data.items() if k not in {"action", "tool", "name"}}
+            else:
+                tool = data.get("tool") or data.get("name")
+                arguments = data.get("arguments", data.get("args", {}))
 
             if isinstance(arguments, str):
                 try:
@@ -106,4 +122,6 @@ class AgentProtocol:
                 "answer": answer
             }
 
-        raise ProtocolError("Unknown action type")
+        raise ProtocolError(f"Unknown action type {str(action)[:40]!r}. To call a tool reply "
+                            '{"action": "tool", "tool": "<tool name>", "arguments": {...}}; to finish reply '
+                            '{"action": "final", "answer": "..."}')
