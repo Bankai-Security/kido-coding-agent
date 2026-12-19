@@ -1,6 +1,13 @@
 # Changelog
 
 ## Unreleased
+- `run_tests` tool for interactive sessions: the agent can run the project's test command to check its
+  change, and you approve each run. The command comes from `validation_commands` (a string or an argument
+  list) or is detected. The model can only add arguments that narrow the run, and arguments that skip tests
+  (`-DskipTests`, `--collect-only`, `-x test`, `-run '^$'`) are refused. Output is reduced to a build-log
+  digest. Available in `agent` mode only, never in headless runs. On Windows, commands such as `npm` are
+  resolved through `PATH`, so `npm.cmd` is found. `command_timeout` now applies to command runs and
+  defaults to 600 seconds (it was a fixed 120).
 - Recovery when the model gets stuck:
   - `edit_file` failures say what to do next. A missing `old_text` explains how to add code; text
     that differs only in indentation is shown as it really appears, with its line; text found in

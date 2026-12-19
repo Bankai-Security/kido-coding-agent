@@ -85,6 +85,12 @@ system.
   dependencies, file context and ranked search.
 - **Read-only Git:** status, diff, log, show and current branch. Kido never runs a Git command
   that changes the repository.
+- **Run tests (interactive only):** `run_tests` runs the project's test command so the agent can
+  check its own change. You approve every run. The command comes from `validation_commands` or is
+  detected from the project (pytest, unittest, npm, Go, Cargo, Maven, Gradle). The model can only
+  add arguments that narrow the run, such as a test file, and arguments that skip tests are
+  refused. Failures come back as a build-log digest. The tool is available only in `agent` mode,
+  and headless runs never get it.
 
 ### 2. Atomic, Verifiable Changes
 Each write goes to a temporary file and is then atomically renamed into place. Before applying a
@@ -361,6 +367,8 @@ endpoint, model or API key.
 | `lookups` | `true` | Enable OSV and package-registry lookups (see [Security Model](#security-model)) |
 | `tool_calling` | `auto` | `auto` (native for `openai`/`openrouter`, JSON otherwise), `native` or `json` |
 | `session_persistence` | `true` | Store conversations locally |
+| `validation_commands` | `[]` (detect) | Test commands, each a string (`"pytest -q"`) or an argument list. `run_tests` and `/test` use the first one |
+| `command_timeout` | `600` | Seconds before a test run or `/run` command is stopped |
 
 | Environment variable | Purpose |
 | --- | --- |
