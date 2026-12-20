@@ -16,7 +16,8 @@ from kido.tools.repository import RepositoryIndex, ContextManager, RepoTool, Git
 
 class ToolRegistry:
 
-    def __init__(self, root=None, permission_prompt=None, policy=None, lookup_client=None):
+    def __init__(self, root=None, permission_prompt=None, policy=None, lookup_client=None, command_prompt=None,
+                 validation_commands=(), command_timeout=120):
 
         self.workspace = Workspace(root, policy=policy)
         self.policy = policy
@@ -28,7 +29,8 @@ class ToolRegistry:
         self.context = ContextManager(self.index)
         from kido.agent.workflow import TaskStore, CommandRunner, DevelopmentWorkflow
         self.tasks = TaskStore(self.workspace)
-        self.command_runner = CommandRunner(self.workspace, lambda argv: False)
+        self.command_runner = CommandRunner(self.workspace, command_prompt or (lambda argv: False),
+                                            timeout=command_timeout)
         self.workflow = DevelopmentWorkflow(self.tasks, self.command_runner)
 
         self.register(
@@ -72,11 +74,26 @@ class ToolRegistry:
         self.evidence = ""
         from kido.tools.transitive import ExplainDependencyTool
         self.register(ExplainDependencyTool(self.workspace, lookup_client, lambda: self.evidence))
+        if command_prompt is not None:
+            # Only a person can approve running code, so headless runs never get this tool.
+            from kido.agent.workflow import detect_test_command
+            from kido.tools.testing import RunTestsTool, resolve_test_command
+            configured = list(validation_commands)
+            self.register(RunTestsTool(self.command_runner,
+                                       lambda: resolve_test_command(configured, detect_test_command(self.workspace.root)),
+                                       self.known_paths))
         self.pipeline_proposals = None
         if policy is not None and policy.pipeline_files == "escalate":
             from kido.tools.escalation import ProposePipelineChangeTool
             self.pipeline_proposals = ProposePipelineChangeTool(self.workspace)
             self.register(self.pipeline_proposals)
+
+    def known_paths(self):
+        """Workspace-relative paths from the index, so paths in logs can be mapped onto real files."""
+        try:
+            return [row[0] for row in self.index.db.execute("SELECT path FROM files LIMIT 50000")]
+        except Exception:
+            return None
 
     def register(self, tool):
 

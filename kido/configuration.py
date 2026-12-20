@@ -6,7 +6,7 @@ except ModuleNotFoundError:  # Python 3.10
 from pathlib import Path
 
 
-DEFAULTS={"provider":"ollama","model":"qwen2.5-coder:3b","endpoint":"http://127.0.0.1:11434","api_key":None,"context_window":8192,"temperature":0.1,"timeout":180,"context_budget":6000,"command_timeout":120,"session_persistence":True,"validation_commands":[],
+DEFAULTS={"provider":"ollama","model":"qwen2.5-coder:3b","endpoint":"http://127.0.0.1:11434","api_key":None,"context_window":8192,"temperature":0.1,"timeout":180,"context_budget":6000,"command_timeout":600,"session_persistence":True,"validation_commands":[],
           "max_steps":10,"max_history_turns":3,"max_observation_length":6000,"max_output_tokens":1024,
           "history_char_budget":48000,"max_protocol_errors":2,"max_total_tokens":0,
           "lookups":True,"tool_calling":"auto","reasoning_effort":None,

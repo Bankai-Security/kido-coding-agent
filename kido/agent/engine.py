@@ -21,6 +21,8 @@ from kido.agent.context import (build_repo_brief, compact_history, estimate_toke
                                 render_tool_catalog, summarize_call)
 
 WRITE_TOOLS = {"create_file", "edit_file", "apply_patch", "delete_file"}
+# Tools that run code in the workspace: agent mode only, and each run needs the user's approval.
+EXECUTE_TOOLS = {"run_tests"}
 _GAVE_UP = object()
 _CUT_OFF = object()
 # A reply the output limit cut off (finish_reason "length") is retried with twice the room, up to this
@@ -42,7 +44,7 @@ class KidoAgent:
 
     def __init__(self, root=None, provider=None, permission_prompt=None, mode="agent", model=None,
                  policy=None, budget=None, autonomous=False, trust_workspace=True, lookup_client=None,
-                 tool_calling=None):
+                 tool_calling=None, command_prompt=None):
 
         config = load_config(root, trust_workspace=trust_workspace)
         self.mode = mode
@@ -64,7 +66,9 @@ class KidoAgent:
         elif lookup_client is None and config.get("lookups") and os.getenv("KIDO_LOOKUPS", "1") != "0":
             from kido.tools.lookups import LookupClient
             lookup_client = LookupClient()
-        self.registry = ToolRegistry(root, permission_prompt, policy=policy, lookup_client=lookup_client)
+        self.registry = ToolRegistry(root, permission_prompt, policy=policy, lookup_client=lookup_client,
+                                     command_prompt=command_prompt, validation_commands=config.get("validation_commands") or [],
+                                     command_timeout=int(config["command_timeout"]))
         mode_setting = tool_calling or config.get("tool_calling", "auto")
         capable = hasattr(self.provider, "chat_tools")
         self.native = capable and (mode_setting == "native" or
@@ -138,10 +142,7 @@ class KidoAgent:
         return contextual_prompt
 
     def _known_paths(self):
-        try:
-            return [row[0] for row in self.registry.index.db.execute("SELECT path FROM files LIMIT 50000")]
-        except Exception:
-            return None
+        return self.registry.known_paths()
 
     def run(self, prompt, callback=None):
         return self.run_structured(prompt, callback)["answer"]
@@ -418,6 +419,8 @@ class KidoAgent:
         self.emit(callback, "tool_call", {"tool": tool_name, "arguments": _summarize_arguments(arguments)})
         if tool_name in WRITE_TOOLS and self.mode != "agent":
             result = {"success": False, "error": f"Mode '{self.mode}' cannot modify files"}
+        elif tool_name in EXECUTE_TOOLS and self.mode != "agent":
+            result = {"success": False, "error": f"Mode '{self.mode}' cannot run commands"}
         else:
             with telemetry.span("kido.tool", tool=tool_name) as active:
                 result = self.registry.execute(tool_name, arguments)

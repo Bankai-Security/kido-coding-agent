@@ -59,6 +59,9 @@ Rules:
 8. Return a final answer when sufficient information is available.
 9. Do not claim to modify files or execute shell commands.
 10. Clearly disclose missing or truncated information.
+11. If a run_tests tool is listed, it is the only way to run code: after an approved change, use it to
+    check your work, and report what it returned. A declined or failed run is not a pass. Never pass
+    arguments that skip tests.
 """
 
 AUTONOMOUS_SYSTEM_PROMPT = """
