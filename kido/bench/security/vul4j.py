@@ -23,6 +23,8 @@ NAME = "vul4j"
 DEFAULT_IMAGE = "tuhhsoftsec/vul4j:latest"
 DATASET_IN_IMAGE = "${VUL4J_GIT:-/vul4j}/dataset/vul4j_dataset.csv"
 CHECKOUT_ROOT = "/tmp/kido-vul4j"
+# Grading needs `vul4j evaluate`, added to Vul4J on 2026-05-29 (commit f3dd2ef). Older images lack it.
+EVALUATE_PROBE = "vul4j evaluate --help >/dev/null"
 
 GOAL = ("Fix security vulnerability {cve} ({cwe}) in this repository. The proof-of-vulnerability tests listed in "
         "the evidence fail because of it. Change the main code so they pass and the project still builds. "

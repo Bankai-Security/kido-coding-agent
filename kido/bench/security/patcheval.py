@@ -108,6 +108,10 @@ def prepare_script(task):
     return (f"find_workdir() {{\n{body}\n}}\n"
             "W=$(find_workdir) || exit 3\n"
             'echo "work directory: $W" >&2\n'
+            # As the official runner does: the patch slot is removed, in this throwaway container, before the
+            # agent sees the project. Deleting it is portable; tar --exclude patterns match differently in
+            # GNU, BSD and BusyBox tar, and BSD tar would also drop a project's own nested fix.patch.
+            'if [[ "$W" -ef /workspace ]]; then rm -f /workspace/fix.patch; fi\n'
             'cd "$W" && tar --exclude=./.git --exclude=node_modules -czf - .')
 
 

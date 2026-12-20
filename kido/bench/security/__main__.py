@@ -101,6 +101,18 @@ def load_tasks(args, backend_factory):
     return [vul4j.task(r, args.image) for r in rows]
 
 
+def check_vul4j_image(backend, image):
+    """Stop before any task (and any model spend) when the image cannot grade: ``vul4j evaluate`` arrived in
+    the Vul4J repository on 2026-05-29, after the last push of ``tuhhsoftsec/vul4j:latest``."""
+    step = backend.execute(image, vul4j.EVALUATE_PROBE, cpu=0.25, memory=512, timeout=300, network=False)
+    if step["code"] != 0:
+        raise SystemExit(
+            f"{image} cannot grade patches: `vul4j evaluate` is missing or broken "
+            f"(exit {step['code']}: {(step['stderr'] or step['stdout'])[-300:].strip()}).\n"
+            "Build an image from the Vul4J repository's Dockerfile (commit f3dd2ef or later), push it to a "
+            "registry, and pass it with --image.")
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     if args.command == "report":
@@ -129,6 +141,8 @@ def main(argv=None):
                   f"{'' if args.local_agent or args.no_egress_lock else ' (network: openrouter.ai only)'}")
         print(f"{args.concurrency} in parallel; results in {args.out}")
         return 0
+    if args.command == "vul4j":
+        check_vul4j_image(backend_factory(), args.image)
     summary = run(BENCHES[args.command](), tasks, backend_factory(), args.out, settings=settings,
                   concurrency=args.concurrency, max_cost=max_cost, control=args.control,
                   retry_errors=args.retry_errors)

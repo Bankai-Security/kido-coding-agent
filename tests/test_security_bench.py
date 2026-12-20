@@ -2,16 +2,19 @@
 
 import io
 import json
+import os
+import shutil
 import subprocess
 import tarfile
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import Mock
 
 from kido.bench.security import common, patcheval, vul4j
 from kido.bench.security.__main__ import main as cli
-from kido.bench.security.modal_backend import extract
+from kido.bench.security.modal_backend import ModalBackend, extract
 from kido.bench.security.runner import PatchEvalBench, Vul4JBench, load_records, run
 
 
@@ -29,6 +32,34 @@ class ScriptedProvider:
 
     def chat(self, messages, structured=False):
         return next(self.responses)
+
+
+class UploadTests(unittest.TestCase):
+    def test_upload_respects_modal_buffer_and_flushes_eof(self):
+        for content in (bytes(range(256)) * 17001, "héllo", b""):
+            with self.subTest(length=len(content)):
+                pending = bytearray()
+                received = bytearray()
+                sandbox = Mock()
+                process = sandbox.exec.return_value
+                writer = process.stdin
+
+                def write(chunk):
+                    self.assertFalse(writer.write_eof.called)
+                    pending.extend(chunk)
+                    self.assertLessEqual(len(pending), 2 * 1024 * 1024)
+
+                def drain():
+                    received.extend(pending)
+                    pending.clear()
+
+                writer.write.side_effect = write
+                writer.drain.side_effect = drain
+                process.wait.return_value = 0
+                ModalBackend.__new__(ModalBackend)._write(sandbox, "/work/input", content)
+                writer.write_eof.assert_called_once_with()
+                self.assertEqual(writer.method_calls[-2:], [unittest.mock.call.write_eof(), unittest.mock.call.drain()])
+                self.assertEqual(received, content.encode() if isinstance(content, str) else content)
 
 
 def git(cwd, *args):
@@ -136,6 +167,29 @@ class PatchEvalTests(unittest.TestCase):
         self.assertEqual(patcheval.workdir_script({"workdir": "/workspace/Proj1/"}),
                          "test -d /workspace/Proj1/.git && echo /workspace/Proj1")
         self.assertIn("'/workspace/a b'", patcheval.workdir_script({"workdir": "/workspace/a b"}))
+
+    def test_agent_archive_excludes_only_workspace_fix_patch(self):
+        bash = shutil.which("bash")
+        if os.name == "nt" and shutil.which("git"):
+            git_bash = Path(shutil.which("git")).resolve().parents[1] / "bin/bash.exe"
+            if git_bash.exists():
+                bash = str(git_bash)
+        if not bash:
+            self.skipTest("archive preparation requires Bash")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for repo in ("workspace", "workspace/project"):
+                (root / repo / ".git").mkdir(parents=True)
+                (root / repo / "fix.patch").write_text(repo)
+            for repo, expected in (("workspace", "./project/fix.patch"), ("workspace/project", "./fix.patch")):
+                script = patcheval.prepare_script({"workdir": "/" + repo}).replace("/workspace", "./workspace")
+                result = subprocess.run([bash, "-c", script], cwd=root, capture_output=True, check=True)
+                with tarfile.open(fileobj=io.BytesIO(result.stdout)) as archive:
+                    patches = [name for name in archive.getnames() if name.endswith("/fix.patch")]
+                    self.assertEqual(patches, [expected])
+            # Removed from the throwaway prepare container only when the project is /workspace itself.
+            self.assertFalse((root / "workspace/fix.patch").exists())
+            self.assertTrue((root / "workspace/project/fix.patch").is_file())
 
     def test_grading_matches_the_official_evaluator(self):
         path, content = patcheval.evaluation_input({}, "diff")
@@ -270,6 +324,32 @@ class RunnerTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_vul4j_image_without_evaluate_stops_before_any_task(self):
+        from kido.bench.security import __main__ as entry
+
+        class NoEvaluate:
+            def __init__(self):
+                self.scripts = []
+
+            def execute(self, image, script, **resources):
+                self.scripts.append(script)
+                return {"code": 2, "stdout": "", "stderr": "invalid choice: 'evaluate'", "seconds": 1.0}
+
+        backend = NoEvaluate()
+        with tempfile.TemporaryDirectory() as temp:
+            dataset = Path(temp) / "vul4j.csv"
+            dataset.write_text(VUL4J_CSV, encoding="utf-8")
+            original = entry.make_backend
+            entry.make_backend = lambda args: backend
+            try:
+                with self.assertRaises(SystemExit) as stopped:
+                    entry.main(["vul4j", "--dataset", str(dataset), "--out", str(Path(temp) / "run")])
+            finally:
+                entry.make_backend = original
+            self.assertFalse((Path(temp) / "run").exists())
+        self.assertIn("vul4j evaluate", str(stopped.exception))
+        self.assertEqual(backend.scripts, [vul4j.EVALUATE_PROBE])
+
     def test_dry_run_starts_nothing(self):
         with tempfile.TemporaryDirectory() as temp:
             dataset = Path(temp) / "patcheval_verified.json"
