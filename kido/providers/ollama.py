@@ -22,6 +22,8 @@ class OllamaProvider(ModelProvider):
         self.context_window = context_window or config["context_window"] or CONTEXT_WINDOW
         self.temperature = temperature
         self.last_usage = None
+        # "length" when num_predict cut the reply off (Ollama's done_reason).
+        self.last_finish_reason = None
 
     def chat(self, messages, structured=False, stream=False, on_chunk=None):
 
@@ -38,12 +40,14 @@ class OllamaProvider(ModelProvider):
 
         if structured:
             payload["format"] = "json"
+        self.last_finish_reason = None
 
         if not stream:
             response = httpx.post(f"{self.base_url}/api/chat",json=payload,timeout=self.timeout)
             response.raise_for_status()
             body=response.json()
             self.last_usage=_usage(body)
+            self.last_finish_reason=body.get("done_reason")
             return body["message"]["content"]
         pieces=[]
         with httpx.stream("POST",f"{self.base_url}/api/chat",json=payload,timeout=self.timeout) as response:
@@ -56,6 +60,7 @@ class OllamaProvider(ModelProvider):
                 if on_chunk and piece: on_chunk(piece)
                 if item.get("done"):
                     self.last_usage=_usage(item)
+                    self.last_finish_reason=item.get("done_reason")
                     break
         return "".join(pieces)
 
@@ -73,12 +78,14 @@ class OllamaProvider(ModelProvider):
                 converted.append({"role":message["role"],"content":message.get("content") or ""})
         payload={"model":self.model,"messages":converted,"tools":tools,"stream":False,
                  "options":{"temperature":self.temperature,"num_ctx":self.context_window,"num_predict":self.max_tokens}}
+        self.last_finish_reason=None
         response=httpx.post(f"{self.base_url}/api/chat",json=payload,timeout=self.timeout)
         if response.status_code==400 and "tool" in response.text.lower():
             raise ToolsUnsupported(response.text[:200])
         response.raise_for_status()
         body=response.json()
         self.last_usage=_usage(body)
+        self.last_finish_reason=body.get("done_reason")
         message=body.get("message") or {}
         if on_chunk and message.get("content"): on_chunk(message["content"])
         return {"content":message.get("content") or "","tool_calls":[

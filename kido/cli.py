@@ -56,6 +56,9 @@ def handle_event(event, data):
             console.print("[red]Tool failed[/red]")
     elif event == "error":
         console.print(f"Agent error: {data['message']}", style="red", markup=False)
+    elif event == "retry":
+        console.print(f"[yellow]Model request failed ({data['reason']}); retry {data['attempt']}/{data['of']} "
+                      f"in {data['wait']}s[/yellow]")
     elif event == "model_chunk":
         console.print(f"[dim]Generating… {data['characters']} chars received[/dim]", end="\r")
 

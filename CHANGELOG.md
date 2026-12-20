@@ -11,6 +11,31 @@
   - `search_code` reports where matches concentrate when it hits its result limit.
   - The JSON protocol accepts a registered tool's name in `action`
     (`{"action": "read_file", "path": ...}`), and `finish`/`done` for `final`.
+- Reasoning models:
+  - A reply cut off by the output limit (`finish_reason: "length"`, often mid-reasoning) is no longer
+    treated as a malformed reply. Its partial tool calls are not run; the request is retried with twice
+    the output limit, up to 32768 tokens, and the run gives up only after five cut-off replies in a row.
+    The self-review retry gets the same extra room. Cut-off replies are counted in `usage` and in
+    `kido bench` results, alongside `model_calls`.
+  - New `reasoning_effort` setting (`KIDO_REASONING_EFFORT`), sent to OpenRouter as `reasoning.effort`.
+    Unset, the model's default applies. A workspace `.kido.toml` cannot set it in headless runs.
+  - The OpenAI-compatible provider reads streamed reasoning, so cancellation stays responsive while a
+    model thinks, and keeps it and the finish reason on `last_reasoning` / `last_finish_reason`.
+  - The headless output limit is 16384 tokens (was 4096): it is a ceiling, and reasoning counts against it.
+- Provider errors:
+  - OpenAI-compatible requests that fail with HTTP 408, 429, 500, 502, 503 or 504, or a network error,
+    are retried up to `max_retries` (5) times. The wait follows `Retry-After` or OpenRouter's
+    `X-RateLimit-Reset`, otherwise it doubles from 2 s up to 60 s with jitter. A provider that asks for a
+    longer wait than `max_retry_wait` (120 s) ends the request at once with `ProviderUnavailable`, which
+    names the wait. Other errors (bad request, missing key, no credits) are not retried. Cancelling a run
+    stops a wait at once. Each retry is a `retry` event, and `usage` and `kido bench` count them.
+  - A run that ends in an error keeps its step count (it was reported as 0).
+- `kido bench` reports:
+  - Errored runs (rate limits, used-up quotas, network failures) are shown as `ERROR` with their reason
+    and are not scored: the pass rate and medians cover attempted runs, `errors` counts the rest, and
+    `pass_rate_all` keeps the strict rate. The exit code is 0 only when every run was attempted and passed.
+  - The JSON report keeps each run's diff (up to 20,000 characters per file), its pipeline escalation,
+    the self-review's issues and the full summary (it was cut at 300 characters).
 - Hosting:
   - `kido serve` listens on `PORT`/`KIDO_PORT` and `KIDO_HOST`, and fills in the OpenRouter or OpenAI
     endpoint when none is set.

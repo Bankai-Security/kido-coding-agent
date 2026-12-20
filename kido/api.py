@@ -22,9 +22,10 @@ STATUSES = {"completed", "no_change", "escalated", "guard_rejected", "gave_up",
             "budget_exhausted", "cancelled", "error"}
 
 # Hosted models have large windows, but every step resends the conversation, so the
-# history budget and the total-token cap are what bound cost.
+# history budget and the total-token cap are what bound cost. The output limit is only a ceiling:
+# reasoning models think before they answer, and a limit they hit wastes the whole reply.
 DEFAULT_HEADLESS_BUDGET = {"max_steps": 40, "max_history_turns": 6, "max_observation_length": 12000,
-                           "max_output_tokens": 4096, "history_char_budget": 60000, "max_protocol_errors": 3,
+                           "max_output_tokens": 16384, "history_char_budget": 60000, "max_protocol_errors": 3,
                            "max_total_tokens": 400000, "context_budget": 3000}
 
 
@@ -197,7 +198,7 @@ def run_task(workspace, goal, *, evidence=None, policy=None, provider=None, budg
     except Exception as error:  # A provider or IO failure must still produce a result.
         changes = public_changes(collect_changes(agent)) if agent else []
         return RunResult(status="error", summary=f"{type(error).__name__}: {error}", changed_files=changes,
-                         usage=agent.usage_report() if agent else {})
+                         steps=agent.last_step if agent else 0, usage=agent.usage_report() if agent else {})
     finally:
         if agent:
             agent.close(purge=True)

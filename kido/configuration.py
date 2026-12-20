@@ -9,10 +9,12 @@ from pathlib import Path
 DEFAULTS={"provider":"ollama","model":"qwen2.5-coder:3b","endpoint":"http://127.0.0.1:11434","api_key":None,"context_window":8192,"temperature":0.1,"timeout":180,"context_budget":6000,"command_timeout":120,"session_persistence":True,"validation_commands":[],
           "max_steps":10,"max_history_turns":3,"max_observation_length":6000,"max_output_tokens":1024,
           "history_char_budget":48000,"max_protocol_errors":2,"max_total_tokens":0,
-          "lookups":True,"tool_calling":"auto"}
+          "lookups":True,"tool_calling":"auto","reasoning_effort":None,
+          "max_retries":5,"max_retry_wait":120}
 
 # Environment overrides win over files, so a service can be configured without writing config.
-ENV_OVERRIDES={"KIDO_PROVIDER":"provider","KIDO_MODEL":"model","KIDO_ENDPOINT":"endpoint","KIDO_API_KEY":"api_key"}
+ENV_OVERRIDES={"KIDO_PROVIDER":"provider","KIDO_MODEL":"model","KIDO_ENDPOINT":"endpoint","KIDO_API_KEY":"api_key",
+             "KIDO_REASONING_EFFORT":"reasoning_effort"}
 # Hosted providers get their public endpoint when none was configured, instead of the local Ollama default.
 PROVIDER_ENDPOINTS={"openrouter":"https://openrouter.ai/api/v1","openai":"https://api.openai.com/v1"}
 HOSTED_PROVIDERS=set(PROVIDER_ENDPOINTS)
@@ -27,8 +29,11 @@ def load_config(workspace=None, trust_workspace=True):
                 with path.open("rb") as stream: loaded=tomllib.load(stream)
             except (OSError,tomllib.TOMLDecodeError): continue
             if path==project_path and not trust_workspace:
-                # An untrusted clone must not redirect Kido (and its API key) to another endpoint.
-                for key in ("endpoint","api_key","provider","model"): loaded.pop(key,None)
+                # An untrusted clone must not redirect Kido (and its API key) to another endpoint,
+                # nor raise reasoning effort, which multiplies what each request costs, nor make a
+                # rate-limited service run wait for hours.
+                for key in ("endpoint","api_key","provider","model","reasoning_effort","max_retries","max_retry_wait"):
+                    loaded.pop(key,None)
             config.update(loaded)
     for variable,key in ENV_OVERRIDES.items():
         if os.getenv(variable): config[key]=os.getenv(variable)
@@ -62,7 +67,10 @@ def _make_provider(config, model=None):
     if config["provider"] in {"openai-compatible","openai","openrouter","lm-studio"}:
         return OpenAICompatibleProvider(config["endpoint"], model or config["model"], config["timeout"], api_key=config.get("api_key"),
                                         max_tokens=config.get("max_output_tokens"), temperature=config.get("temperature",0.1),
-                                        stream_usage=config["provider"] in {"openai","openrouter"})
+                                        stream_usage=config["provider"] in {"openai","openrouter"},
+                                        reasoning_effort=config.get("reasoning_effort") or None,
+                                        max_retries=int(config.get("max_retries",5)),
+                                        max_retry_wait=float(config.get("max_retry_wait",120)))
     return OllamaProvider(model=model or config["model"], base_url=config["endpoint"], timeout=config["timeout"],
                           context_window=config["context_window"], temperature=config.get("temperature",0.1),
                           max_tokens=config.get("max_output_tokens"))

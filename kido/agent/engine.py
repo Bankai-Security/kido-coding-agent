@@ -20,6 +20,14 @@ from kido.agent.context import (build_repo_brief, compact_history, estimate_toke
 
 WRITE_TOOLS = {"create_file", "edit_file", "apply_patch", "delete_file"}
 _GAVE_UP = object()
+_CUT_OFF = object()
+# A reply the output limit cut off (finish_reason "length") is retried with twice the room, up to this
+# ceiling; reasoning models can spend thousands of tokens thinking before they write anything.
+MAX_OUTPUT_CEILING = 32768
+# Consecutive cut-off replies before a run stops: enough to grow the limit to the ceiling and retry there.
+MAX_CUT_OFF_REPLIES = 5
+CUT_OFF_NOTE = ("Your previous reply hit the output limit before it was complete. Think briefly, then reply with "
+                "one tool call or your final answer.")
 # Consecutive repeats of tool calls already made before a run is stopped as stuck. Each repeat
 # first gets a redirect naming concrete next steps; a model that still repeats is not progressing.
 MAX_CONSECUTIVE_REPEATS = 3
@@ -63,6 +71,10 @@ class KidoAgent:
         self.registry.context.budget = self.budget["context_budget"]
         self.cancel_event = threading.Event()
         self.model_calls = 0
+        self.cut_off_replies = 0
+        self.retries = 0
+        # The step a run is on, so a run that ends in an exception still reports how far it got.
+        self.last_step = 0
         self.usage = {"prompt_tokens": 0, "completion_tokens": 0, "estimated": False}
 
     def build_system_prompt(self):
@@ -148,7 +160,30 @@ class KidoAgent:
             *self.history,
             {"role": "user", "content": self.build_prompt(prompt, evidence, include_brief)},
         ]
-        state = {"executed": set(), "index": {}, "protocol_errors": 0, "results": {}, "repeats": 0}
+        state = {"executed": set(), "index": {}, "protocol_errors": 0, "results": {}, "repeats": 0, "cut_off": 0}
+        # A cut-off reply raises the provider's output limit for the rest of the run; the next run starts
+        # from the configured limit again.
+        configured_limit = getattr(self.provider, "max_tokens", None)
+        # A provider that retries rate limits and overload asks the run whether to keep waiting, and
+        # reports each retry as an event.
+        hooks = {}
+        if hasattr(self.provider, "on_retry"):
+            hooks = {"should_stop": self.provider.should_stop, "on_retry": self.provider.on_retry}
+            self.provider.should_stop = lambda: self.cancel_event.is_set()
+
+            def on_retry(info):
+                self.retries += 1
+                self.emit(callback, "retry", info)
+            self.provider.on_retry = on_retry
+        try:
+            return self._loop(prompt, messages, state, callback, review_hook)
+        finally:
+            if getattr(self.provider, "max_tokens", None) != configured_limit:
+                self.provider.max_tokens = configured_limit
+            for name, value in hooks.items():
+                setattr(self.provider, name, value)
+
+    def _loop(self, prompt, messages, state, callback, review_hook):
         max_steps = self.budget["max_steps"]
         token_budget = self.budget["max_total_tokens"]
 
@@ -156,6 +191,7 @@ class KidoAgent:
             return {"status": status, "answer": answer, "steps": step}
 
         for step in range(1, max_steps + 1):
+            self.last_step = step
             self.emit(callback, "step", {"step": step})
             if self.cancel_event.is_set():
                 return outcome("cancelled", "Workflow cancelled.", step)
@@ -185,6 +221,10 @@ class KidoAgent:
                                           f"({state['repeats']} in a row) instead of making progress.", step)
             if final is _GAVE_UP:
                 return outcome("gave_up", "Unable to continue: the model returned repeated invalid responses.", step)
+            if final is _CUT_OFF:
+                return outcome("gave_up", f"Unable to continue: {state['cut_off']} replies in a row hit the output "
+                                          f"limit ({getattr(self.provider, 'max_tokens', '?')} tokens) before they "
+                                          "were complete.", step)
             if final is None:
                 continue
             feedback = review_hook(final) if review_hook else None
@@ -215,6 +255,9 @@ class KidoAgent:
         else:
             raw_response = self.provider.chat(messages, structured=True)
         self.record_usage(messages, raw_response)
+        if self._was_cut_off():
+            return self._cut_off(messages, state, callback)
+        state["cut_off"] = 0
         messages.append({"role": "assistant", "content": raw_response})
         try:
             decision = AgentProtocol.parse(raw_response, tool_names=set(self.registry.tools))
@@ -236,6 +279,10 @@ class KidoAgent:
                                         on_chunk=self._stream_callback(callback))
         content, calls = turn.get("content") or "", turn.get("tool_calls") or []
         self.record_usage(messages, content + json.dumps(calls))
+        if self._was_cut_off():
+            # Tool calls in a cut-off reply may have half-written arguments: none of them run.
+            return self._cut_off(messages, state, callback)
+        state["cut_off"] = 0
         if not calls:
             messages.append({"role": "assistant", "content": content})
             if content.strip():
@@ -264,6 +311,27 @@ class KidoAgent:
             observation = format_observation(result, self.budget["max_observation_length"])
             state["index"][len(messages)] = (call["name"], signature, summarize_call(call["name"], arguments, result))
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": observation})
+        return None
+
+    def _was_cut_off(self):
+        return getattr(self.provider, "last_finish_reason", None) == "length"
+
+    def _cut_off(self, messages, state, callback):
+        """A reply the output limit stopped is not a malformed reply: the model ran out of room, usually
+        while reasoning. Retry the same request with a larger limit; at the ceiling, ask it to be brief."""
+        self.cut_off_replies += 1
+        state["cut_off"] += 1
+        limit = getattr(self.provider, "max_tokens", None)
+        if state["cut_off"] >= MAX_CUT_OFF_REPLIES:
+            self.emit(callback, "error", {"message": f"Reply cut off by the output limit ({limit} tokens); giving up"})
+            return _CUT_OFF
+        if hasattr(self.provider, "max_tokens") and (limit is None or int(limit) < MAX_OUTPUT_CEILING):
+            self.provider.max_tokens = MAX_OUTPUT_CEILING if limit is None else min(int(limit) * 2, MAX_OUTPUT_CEILING)
+            self.emit(callback, "error", {"message": f"Reply cut off by the output limit ({limit} tokens); "
+                                                     f"retrying with {self.provider.max_tokens}"})
+        else:
+            self.emit(callback, "error", {"message": f"Reply cut off by the output limit ({limit} tokens)"})
+            messages.append({"role": "user", "content": CUT_OFF_NOTE})
         return None
 
     def _protocol_error(self, messages, state, callback, instruction, error):
@@ -319,7 +387,9 @@ class KidoAgent:
         return self.usage["prompt_tokens"] + self.usage["completion_tokens"]
 
     def usage_report(self):
-        return {"model_calls": self.model_calls, **self.usage, "total_tokens": self.total_tokens()}
+        return {"model_calls": self.model_calls, "cut_off_replies": self.cut_off_replies, "retries": self.retries,
+                **self.usage,
+                "total_tokens": self.total_tokens()}
 
     def reset(self):
 

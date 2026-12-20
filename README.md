@@ -350,10 +350,13 @@ endpoint, model or API key.
 | `context_window` | `8192` | Ollama context window |
 | `temperature` | `0.1` | Sampling temperature |
 | `timeout` | `180` | Model request timeout in seconds |
+| `max_retries` | `5` | Retries of a model request that failed with HTTP 408, 429, 500, 502, 503 or 504 or a network error. Waits follow `Retry-After` / `X-RateLimit-Reset`, otherwise double from 2 s up to 60 s (OpenAI-compatible providers) |
+| `max_retry_wait` | `120` | Longest wait, in seconds, for one retry. A provider that asks for longer (for example a used-up daily quota) ends the request at once |
 | `max_steps` | `10` | Tool-loop steps per turn (headless default: 40) |
 | `max_history_turns` | `3` | Conversation turns kept in context |
 | `max_observation_length` | `6000` | Tool output characters returned to the model |
-| `max_output_tokens` | `1024` | Model output token limit (headless default: 4096) |
+| `max_output_tokens` | `1024` | Model output token limit, reasoning included (headless default: 16384). A reply cut off by the limit is retried with twice the room, up to 32768 |
+| `reasoning_effort` | none (model default) | OpenRouter reasoning effort: `max`, `xhigh`, `high`, `medium`, `low`, `minimal` or `none`. Not read from a workspace `.kido.toml` in headless runs |
 | `history_char_budget` | `48000` | Conversation size that triggers compaction of older tool outputs (headless default: 60000) |
 | `max_total_tokens` | `0` (no cap) | Total prompt and completion tokens per run (headless default: 400000) |
 | `max_protocol_errors` | `2` | Consecutive malformed model replies before giving up (headless default: 3) |
@@ -365,6 +368,7 @@ endpoint, model or API key.
 | Environment variable | Purpose |
 | --- | --- |
 | `KIDO_PROVIDER` / `KIDO_MODEL` / `KIDO_ENDPOINT` / `KIDO_API_KEY` | Override provider settings |
+| `KIDO_REASONING_EFFORT` | Override `reasoning_effort` |
 | `KIDO_STATE_DIR` | Move all local state (index, tasks, sessions) into one directory |
 | `KIDO_SERVICE_TOKEN` | Bearer token required by `kido serve` (at least 16 characters) |
 | `KIDO_MAX_RUNS` | Maximum concurrent service runs (default `4`) |
@@ -528,7 +532,11 @@ kido bench --scenario log4j-maven-property --tool-calling native
 
 OSV and registry answers come from per-scenario fixtures, so runs are repeatable; pass
 `--live-lookups` to query the real services. The report shows pass or fail per check, status,
-steps, tokens and time, plus the pass rate and median token use.
+steps, tokens and time, plus the pass rate and median token use. A run that ended in an error (a
+rate limit, a used-up quota, a network failure) is shown as `ERROR` with its reason and is not
+scored: the pass rate and medians cover attempted runs, the errors are counted beside them, and
+`pass_rate_all` in the JSON report is the strict rate over every run. The JSON report also keeps
+each run's diff, any pipeline escalation, the self-review's issues and the full summary.
 
 ---
 
