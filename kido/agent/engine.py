@@ -283,8 +283,11 @@ class KidoAgent:
             # Tool calls in a cut-off reply may have half-written arguments: none of them run.
             return self._cut_off(messages, state, callback)
         state["cut_off"] = 0
+        # Providers whose replies carry more than text and calls (Claude's thinking blocks) return them
+        # as provider_blocks, to be sent back unchanged.
+        extra = {"provider_blocks": turn["provider_blocks"]} if turn.get("provider_blocks") is not None else {}
         if not calls:
-            messages.append({"role": "assistant", "content": content})
+            messages.append({"role": "assistant", "content": content, **extra})
             if content.strip():
                 state["protocol_errors"] = 0
                 return content.strip()
@@ -295,7 +298,7 @@ class KidoAgent:
         messages.append({"role": "assistant", "content": content or None, "tool_calls": [
             {"id": call["id"], "type": "function",
              "function": {"name": call["name"], "arguments": call["arguments"] if isinstance(call["arguments"], str)
-                          else json.dumps(call["arguments"])}} for call in calls]})
+                          else json.dumps(call["arguments"])}} for call in calls], **extra})
         for call in calls:
             arguments = call["arguments"]
             if isinstance(arguments, str):
@@ -376,6 +379,10 @@ class KidoAgent:
         if usage and usage.get("prompt_tokens") is not None:
             self.usage["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
             self.usage["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+            # Prompt caching: prompt_tokens includes these; they are billed at different rates.
+            for key in ("cache_read_tokens", "cache_write_tokens"):
+                if usage.get(key) is not None:
+                    self.usage[key] = self.usage.get(key, 0) + int(usage[key])
             self.provider.last_usage = None
         else:
             # Providers that report nothing are estimated, so budgets still apply.

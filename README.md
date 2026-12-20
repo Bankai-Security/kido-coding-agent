@@ -223,6 +223,7 @@ flowchart LR
     subgraph Providers
         OLL["Ollama"]
         OAI["OpenAI-compatible<br/>(LM Studio, OpenRouter, …)"]
+        CLA["Claude<br/>(Anthropic SDK, prompt caching)"]
     end
 
     CLI --> AGENT
@@ -250,7 +251,7 @@ flowchart LR
 | --- | --- |
 | Language | Python ≥ 3.10 |
 | Terminal UI | prompt-toolkit, rich |
-| Model access | httpx (Ollama and OpenAI-compatible chat completions, streaming) |
+| Model access | httpx (Ollama and OpenAI-compatible chat completions, streaming); `anthropic` SDK for Claude (optional extra) |
 | Indexing and state | SQLite, FTS5, Python `ast` |
 | Service | Starlette, uvicorn (optional `server` extra) |
 | Testing | `unittest`, Starlette TestClient |
@@ -301,12 +302,14 @@ flowchart LR
   - [Ollama](https://ollama.com) running locally with the configured model pulled (default
     `qwen2.5-coder:3b`)
   - an OpenAI-compatible endpoint (LM Studio, OpenRouter or similar)
+  - Claude through Anthropic's API (install the `anthropic` extra, see [Claude](#claude))
 
 ### Install
 
 ```bash
 python -m pip install -e .            # CLI
 python -m pip install -e ".[server]"  # CLI + kido serve
+python -m pip install -e ".[anthropic]"  # CLI + the Claude provider
 pipx install .                        # isolated executable install
 ```
 
@@ -343,7 +346,7 @@ endpoint, model or API key.
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `provider` | `ollama` | `ollama`, `openai-compatible`, `openai`, `openrouter` or `lm-studio` |
+| `provider` | `ollama` | `ollama`, `openai-compatible`, `openai`, `openrouter`, `lm-studio` or `anthropic` |
 | `model` | `qwen2.5-coder:3b` | Model name passed to the provider |
 | `endpoint` | `http://127.0.0.1:11434` | Provider base URL. `host`, `host/v1`, `host/api/v1` and full `/chat/completions` URLs are all accepted |
 | `api_key` | none | Bearer key for OpenAI-compatible endpoints. Set it globally or through `KIDO_API_KEY`, never in project TOML |
@@ -356,7 +359,8 @@ endpoint, model or API key.
 | `max_history_turns` | `3` | Conversation turns kept in context |
 | `max_observation_length` | `6000` | Tool output characters returned to the model |
 | `max_output_tokens` | `1024` | Model output token limit, reasoning included (headless default: 16384). A reply cut off by the limit is retried with twice the room, up to 32768 |
-| `reasoning_effort` | none (model default) | OpenRouter reasoning effort: `max`, `xhigh`, `high`, `medium`, `low`, `minimal` or `none`. Not read from a workspace `.kido.toml` in headless runs |
+| `reasoning_effort` | none (model default) | OpenRouter reasoning effort: `max`, `xhigh`, `high`, `medium`, `low`, `minimal` or `none`. For Claude, the effort level (`low`, `medium`, `high`, `xhigh` or `max`). Not read from a workspace `.kido.toml` in headless runs |
+| `refusal_fallback` | `true` | Claude only: when a model that supports it declines a request, the API runs it on a fallback model instead |
 | `history_char_budget` | `48000` | Conversation size that triggers compaction of older tool outputs (headless default: 60000) |
 | `max_total_tokens` | `0` (no cap) | Total prompt and completion tokens per run (headless default: 400000) |
 | `max_protocol_errors` | `2` | Consecutive malformed model replies before giving up (headless default: 3) |
@@ -375,6 +379,27 @@ endpoint, model or API key.
 | `KIDO_LOOKUPS` | Set to `0` to disable OSV and registry lookups |
 | `PORT` / `KIDO_PORT` | Port for `kido serve` (Railway and similar platforms set `PORT`) |
 | `KIDO_HOST` | Address for `kido serve` (`0.0.0.0` in the container image; `::` for IPv6 private networks) |
+
+
+### Claude
+
+Set `provider = "anthropic"` (or `KIDO_PROVIDER=anthropic`) and install the extra:
+`python -m pip install -e ".[anthropic]"`. The model defaults to `claude-opus-5-5`. The key comes
+from `KIDO_API_KEY`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, or, on your own machine, from
+`ant auth login`.
+
+- **Prompt caching.** The tools and system prompt are cached together, and the cache follows the
+  conversation as it grows. Each step pays full price only for what it added. `usage` reports
+  `cache_read_tokens` and `cache_write_tokens`.
+- **Thinking.** Current Claude models always think, and `reasoning_effort` sets how much. Their
+  thinking blocks are sent back unchanged. When history compaction rewrites an earlier message, the
+  blocks after it are dropped, because the API rejects blocks whose earlier conversation has changed.
+- **Output limit.** At least 64,000 tokens per reply, since thinking counts against it. Only generated
+  tokens are billed.
+- **Refusals.** With `refusal_fallback` on, a request the model declines is re-run on a fallback model
+  by the API. A request that is still declined ends the run with an error.
+- **Retries.** Rate limits, overload (HTTP 529) and dropped connections are retried as for other
+  hosted providers.
 
 ---
 

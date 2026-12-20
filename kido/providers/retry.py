@@ -17,7 +17,8 @@ import httpx
 
 from kido.providers.base import ProviderUnavailable, StreamCancelled
 
-RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
+# 529 is Anthropic's "overloaded".
+RETRY_STATUSES = {408, 429, 500, 502, 503, 504, 529}
 BASE_DELAY = 2.0
 MAX_DELAY = 60.0
 WAIT_SLICE = 0.5  # cancellation is checked this often while waiting

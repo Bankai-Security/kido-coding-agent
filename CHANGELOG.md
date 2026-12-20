@@ -1,6 +1,20 @@
 # Changelog
 
 ## Unreleased
+- Claude provider (`provider = "anthropic"`, optional `anthropic` extra), built on the official SDK and
+  defaulting to `claude-opus-5-5`:
+  - Prompt caching: a breakpoint on the system prompt (covering the tools) plus automatic caching of the
+    growing conversation. `usage` gains `cache_read_tokens` and `cache_write_tokens`.
+  - Thinking blocks are sent back unchanged. When history compaction rewrites an earlier message, the
+    blocks after it are dropped instead of being rejected by the API. A rejection that still happens drops
+    every block and retries once.
+  - `reasoning_effort` sets Claude's effort. No sampling parameters are sent. The output limit is at least
+    64,000 tokens.
+  - Server-side refusal fallback on the models that support it (`refusal_fallback`, on by default). A
+    request that is still declined ends the run with `ModelRefused`.
+  - SDK errors go through Kido's retry handling, so waits honour `retry-after`, can be cancelled and are
+    reported as `retry` events. HTTP 529 (overloaded) is now retried for every provider.
+  - `kido serve` accepts `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` in place of `KIDO_API_KEY`.
 - Recovery when the model gets stuck:
   - `edit_file` failures say what to do next. A missing `old_text` explains how to add code; text
     that differs only in indentation is shown as it really appears, with its line; text found in
