@@ -110,6 +110,22 @@ system.
   the code they import (Python, JavaScript) or are named after (Java, Go), lead the repository brief.
   Frames in dependencies and the standard library are dropped. With `run_command`, an edit made before any
   reproduction gets a reminder to reproduce first.
+- **Precise navigation:** `navigate` asks the language's own analyzer for a symbol's definition, its real
+  references (not every use of the same name) or its type and docs: jedi for Python
+  (`pip install -e ".[navigation]"`), gopls for Go, and the TypeScript 5/6 language service through Node for
+  JavaScript and TypeScript. Each language is offered only when its analyzer is installed; otherwise
+  `find_symbol` and `find_references` remain. The benchmark agent image installs all three.
+- **Nothing broken:** `compare_tests` runs a test command on the original code and on Kido's change and
+  reports only the tests that fail with the change; tests that already failed are listed apart. Without
+  test names in the output it compares exit codes. Runs that can execute commands are asked once to use it
+  before finishing; the result is in `result.test_comparison`.
+- **Repair playbooks:** when the task names a CWE or describes a common vulnerability class (path traversal,
+  command injection, prototype pollution, ReDoS, SSRF, XSS, injection into queries, unsafe
+  deserialization, XXE, open redirect, missing authorization, memory safety), a short playbook joins the
+  prompt: how to reproduce it, where fixes belong, and which fixes look right but do not hold.
+- **A stronger model when stuck:** `run_task(strong_model=...)` (or `strong_provider=`) names a stronger
+  model that takes over for six steps when fixes keep failing their checks or the project check fails, then
+  hands back. Only those steps pay its price; `usage` reports `strong_model_calls` and `escalations`.
 - **Every instance:** `find_variants` lists other places with the code a fix changed: copies of the lines
   it replaced, and other calls to what it removed or changed (rare calls first; tests and the lines already
   fixed are left out). Before a run finishes, Kido is shown these leads once, fixes the ones with the same
@@ -650,15 +666,25 @@ scored: the pass rate and medians cover attempted runs, the errors are counted b
 `pass_rate_all` in the JSON report is the strict rate over every run. The JSON report also keeps
 each run's diff, any pipeline escalation, the self-review's issues and the full summary.
 
-### External security benchmarks (PatchEval-Verified, Vul4J)
+### External benchmarks (PatchEval-Verified, Vul4J, SWE-bench)
 
-`python -m kido.bench.security` runs Kido on two public vulnerability-repair benchmarks. Each patch is
-graded by that benchmark's own exploit test, in containers on [Modal](https://modal.com):
+`python -m kido.bench.security` runs Kido on two public vulnerability-repair benchmarks and on SWE-bench. Each
+patch is graded by that benchmark's own tests, in containers on [Modal](https://modal.com):
 
 | Benchmark | Tasks | What Kido gets | Pass condition |
 | --- | --- | --- | --- |
 | [PatchEval-Verified](https://github.com/bytedance/PatchEval) | 230 CVEs (83 Go, 77 JavaScript, 70 Python) | The CVE description only, as in the official prompt | `fix-run.sh` exits 0: the patch applies and the PoC no longer works |
 | [Vul4J](https://github.com/tuhh-softsec/vul4j) | 79 Java vulnerabilities with PoV tests | CVE, CWE and the failing PoV test names | `vul4j evaluate`: compiles, PoV tests pass, marked SpotBugs warnings gone |
+| [SWE-bench Verified](https://www.swebench.com) | 500 Python GitHub issues | The issue text only | The official harness's report: FAIL_TO_PASS tests now pass and PASS_TO_PASS still do |
+
+**SWE-bench** needs `pip install -e ".[bench,swebench]"` (the official `swebench` package, version 5 or later,
+which supplies each instance's image, eval script and log parser). Grading applies the patch with the
+harness's own fallback chain in a fresh container of the instance image and scores the log with
+`get_eval_report`. Kido works on `/testbed` without its Git history. Test files Kido changes or adds are left
+out of the submitted patch (records list them as `test_files_not_submitted`): the benchmark applies its own
+test patch, and Kido's tests are not what is graded. The reference patch, test names and eval script stay
+on the host; the agent container never receives them. With `--commands`, commands run in the instance
+image with its conda environment active. `--control gold` checks the grader with the reference patch.
 
 Each task runs in three short-lived containers:
 1. **Prepare.** Copies the vulnerable project out of the benchmark image, with no network access.
@@ -713,7 +739,13 @@ python -m kido.bench.security vul4j --sample 2 --seed 1 --max-cost 1 --out runs/
 # 3. Full runs.
 python -m kido.bench.security patcheval --dataset $DATA --concurrency 30 --max-cost 10 --out runs/patcheval
 python -m kido.bench.security report runs/patcheval
+# SWE-bench: grader check, then a pilot with commands.
+python -m kido.bench.security swebench --sample 2 --control gold --out runs/grader-swe
+python -m kido.bench.security swebench --sample 10 --commands --max-cost 2 --out runs/pilot-swe
 ```
+
+`--strong-model` (with `--strong-provider-order`) names a stronger OpenRouter model for the steps where Kido
+is stuck; its calls count toward the same token cap and spend cap.
 
 **Run directory contents:**
 - `results.jsonl`: one record per task, with Kido's status, tokens, provider-reported cost, the diff, the

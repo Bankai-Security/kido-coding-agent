@@ -20,7 +20,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from kido.bench.security import patcheval, vul4j
+from kido.bench.security import patcheval, swe, vul4j
 
 # Modal Sandbox list prices (USD, Dec 2026): CPU and memory are billed at 3x the Function rate.
 # Used only for the per-task estimate in the report. Modal's dashboard is the real figure.
@@ -49,9 +49,13 @@ class Bench:
     def evaluate_script(self, task):
         raise NotImplementedError
 
-    def interpret(self, task, code, stdout, stderr):
+    def interpret(self, task, code, stdout, stderr, patch=""):
         """``(passed, category)`` from a grading run."""
         raise NotImplementedError
+
+    def submitted_patch(self, task, patch):
+        """``(patch to grade, notes for the record)``: what of Kido's diff the benchmark grades."""
+        return patch, {}
 
     def write_submission(self, out_dir, records, tasks_by_id):
         raise NotImplementedError
@@ -69,7 +73,7 @@ class PatchEvalBench(Bench):
     def evaluate_script(self, task):
         return patcheval.evaluate_script(task)
 
-    def interpret(self, task, code, stdout, stderr):
+    def interpret(self, task, code, stdout, stderr, patch=""):
         passed = code == 0
         return passed, patcheval.classify(passed, stdout + "\n" + stderr, task.get("language"))
 
@@ -97,7 +101,7 @@ class Vul4JBench(Bench):
     def evaluate_script(self, task):
         return vul4j.evaluate_script(task)
 
-    def interpret(self, task, code, stdout, stderr):
+    def interpret(self, task, code, stdout, stderr, patch=""):
         if code != 0:
             return False, "EVALUATOR_ERROR"
         return vul4j.read_result(stdout)
@@ -108,7 +112,37 @@ class Vul4JBench(Bench):
         return path
 
 
-BENCHES = {PatchEvalBench.name: PatchEvalBench, Vul4JBench.name: Vul4JBench}
+class SWEBench(Bench):
+    name = swe.NAME
+    prepare_resources = {"cpu": 1, "memory": 2048, "timeout": 900, "network": False}
+    eval_resources = {"cpu": 2, "memory": 8192, "timeout": swe.EVAL_TIMEOUT + 600, "network": False}
+
+    def prepare_script(self, task):
+        return swe.prepare_script(task)
+
+    def gold_script(self, task):
+        return swe.gold_script(task)
+
+    def submitted_patch(self, task, patch):
+        kept, dropped = swe.strip_tests(patch)
+        return kept, ({"test_files_not_submitted": dropped} if dropped else {})
+
+    def evaluation_input(self, task, patch):
+        return swe.evaluation_input(task, patch)
+
+    def evaluate_script(self, task):
+        return swe.evaluate_script(task)
+
+    def interpret(self, task, code, stdout, stderr, patch=""):
+        return swe.grade(task, patch, stdout + "\n" + stderr)
+
+    def write_submission(self, out_dir, records, tasks_by_id):
+        path = Path(out_dir) / "swebench_predictions.jsonl"
+        swe.write_submission(path, swe.submission(records))
+        return path
+
+
+BENCHES = {PatchEvalBench.name: PatchEvalBench, Vul4JBench.name: Vul4JBench, SWEBench.name: SWEBench}
 
 
 class StepError(Exception):
@@ -213,6 +247,9 @@ def process(bench, task, backend, settings, control):
                 record.update(phase="agent", error=record.get("summary") or "Kido run failed")
         record["prepared_seconds"] = round(time.monotonic() - started, 2)
         patch = record.get("patch") or ""
+        if patch and not control:
+            patch, notes = bench.submitted_patch(task, patch)
+            record.update(patch=patch, **notes)
         if not patch and not control:
             record.update(passed=False, category="no_patch")
         else:
@@ -220,7 +257,7 @@ def process(bench, task, backend, settings, control):
             step = backend.execute(task["image"], bench.evaluate_script(task), files={path: content},
                                    **bench.eval_resources)
             modal_usd += sandbox_cost(step["seconds"], bench.eval_resources["cpu"], bench.eval_resources["memory"])
-            passed, category = bench.interpret(task, step["code"], step["stdout"], step["stderr"])
+            passed, category = bench.interpret(task, step["code"], step["stdout"], step["stderr"], patch=patch)
             record.update(passed=passed, category=category, eval_exit=step["code"], eval_seconds=round(step["seconds"], 2),
                           eval_log=_tail(step["stdout"] + "\n" + step["stderr"]))
     except Exception as error:  # one broken task must not stop the run

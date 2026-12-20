@@ -56,8 +56,11 @@ class ToolRegistry:
         }
         for name, (description, props, operation) in schemas.items():
             self.register(ModificationTool(self.changes, name, description, props, operation))
+        from kido.tools.navigation import NavigateTool, available_backends
         from kido.tools.revert import RevertChangesTool
         from kido.tools.variants import FindVariantsTool
+        if available_backends():
+            self.register(NavigateTool(self.workspace, available_backends()))
         self.register(RevertChangesTool(self.changes, self.workspace))
         self.register(FindVariantsTool(self.changes, self.workspace, self.index))
         for name in ("get_repository_map","find_symbol","get_symbol_definition","find_references","get_dependencies","get_file_context","search_repository"):
@@ -93,12 +96,13 @@ class ToolRegistry:
             # The caller chose where commands run: a disposable container, or this machine with the user's
             # approval inside the executor.
             from kido.tools.commands import RunCommandTool
-            from kido.tools.regression import VerifyRegressionTestTool
+            from kido.tools.regression import CompareTestsTool, VerifyRegressionTestTool
             if hasattr(command_executor, "attach"):
                 command_executor.attach(self.workspace.root,
                                         lambda: list(dict.fromkeys(e["path"] for e in self.changes.journal)))
             self.register(RunCommandTool(command_executor))
             self.register(VerifyRegressionTestTool(command_executor, self.changes, self.workspace))
+            self.register(CompareTestsTool(command_executor, self.changes, self.workspace))
         self.pipeline_proposals = None
         if policy is not None and policy.pipeline_files == "escalate":
             from kido.tools.escalation import ProposePipelineChangeTool

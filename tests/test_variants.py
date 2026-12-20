@@ -121,10 +121,11 @@ class PooledSelectionTests(RepoCase):
             # Attempt 1 fixes parse only: smaller, and its own test is verified.
             FIX_PARSE, tool("create_file", path="tests/test_parse.py", content="def test_parse(): pass\n"),
             tool("verify_regression_test", command="check parse"), final("Fixed parse"),
-            final("Fixed parse; load is not reachable with None"),
+            final("Fixed parse; load is not reachable with None"), final("Fixed parse; no other tests"),
             # Attempt 2 fixes both.
             FIX_PARSE, FIX_LOAD, tool("create_file", path="tests/test_load.py", content="def test_load(): pass\n"),
-            tool("verify_regression_test", command="check load"), final("Fixed parse and load")])
+            tool("verify_regression_test", command="check load"), final("Fixed parse and load"),
+            final("Fixed parse and load; no other tests")])
         executor = checker(self.root)
         result = run_task(self.root, "Fix None handling", provider=provider, lookup_client=False,
                           self_review=False, command_executor=executor, attempts=3)

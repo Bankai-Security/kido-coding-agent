@@ -105,6 +105,27 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("+++ b/build/out.txt", diff)  # ignored by the project, still part of the patch
         self.assertTrue(diff.endswith("\n"))
 
+    def test_removing_git_tolerates_its_background_maintenance(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as temp:
+            # A lock file removed before the cleanup reaches it is not an error.
+            common._force_remove(os.unlink, str(Path(temp) / "maintenance.lock"), None)
+            target = Path(temp) / ".git"
+            target.mkdir()
+            real = shutil.rmtree
+            calls = []
+
+            def flaky(path, onerror=None):
+                calls.append(path)
+                if len(calls) == 1:
+                    raise OSError(66, "Directory not empty")  # a file appeared after its directory was emptied
+                real(path, onerror=onerror)
+
+            with mock.patch.object(common.shutil, "rmtree", flaky), mock.patch.object(common.time, "sleep"):
+                common._remove_tree(target)
+            self.assertEqual(len(calls), 2)
+            self.assertFalse(target.exists())
+
     def test_extract_refuses_paths_outside_the_workspace(self):
         with tempfile.TemporaryDirectory() as temp:
             with self.assertRaises(ValueError):

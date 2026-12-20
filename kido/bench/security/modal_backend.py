@@ -34,14 +34,21 @@ def _shell_quote(text):
     return "'" + text.replace("'", "'\"'\"'") + "'"
 
 
+# Pinned so every run navigates with the same analyzers (TypeScript 7 has no language service API).
+TYPESCRIPT_VERSION = "5.8.3"
+GO_VERSION = "1.26.1"
+GOPLS_VERSION = "v0.25.0"
+
+
 def kido_requirements(root=KIDO_ROOT):
-    """Kido's runtime dependencies and its tree-sitter extra, read from pyproject.toml."""
+    """Kido's runtime dependencies and its tree-sitter and navigation extras, read from pyproject.toml."""
     try:
         import tomllib
     except ModuleNotFoundError:  # Python 3.10
         import tomli as tomllib
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    return [*project["dependencies"], *project["optional-dependencies"]["treesitter"]]
+    extras = project["optional-dependencies"]
+    return [*project["dependencies"], *extras["treesitter"], *extras["navigation"]]
 
 
 def extract(tarball, target):
@@ -69,7 +76,8 @@ class LocalAgent:
     def run_agent(self, task, tarball, settings, validate=None, commands=None):
         with tempfile.TemporaryDirectory(prefix="kido-security-") as temp:
             workspace = extract(tarball, Path(temp) / "repo")
-            record = solve(task, workspace, settings=settings,
+            agent_task = {key: value for key, value in task.items() if key != "grading"}
+            record = solve(agent_task, workspace, settings=settings,
                            validate=(lambda root: validate(workspace_diff(root))) if validate else None,
                            command_request=commands)
         record["sandbox_usd"] = 0.0
@@ -103,10 +111,17 @@ class ModalBackend:
             if self._kido_image is None:
                 self._kido_image = (
                     self.modal.Image.debian_slim(python_version="3.12")
-                    .apt_install("git")
+                    .apt_install("git", "curl", "ca-certificates", "nodejs", "npm")
                     .pip_install(*kido_requirements())
+                    # The navigate tool's analyzers for JavaScript/TypeScript and Go. Each step may fail
+                    # without failing the image: the tool then works for the other languages.
+                    .run_commands(f"npm install -g typescript@{TYPESCRIPT_VERSION} || true",
+                                  f"(curl -fsSL https://go.dev/dl/go{GO_VERSION}.linux-amd64.tar.gz | tar -C /usr/local -xz"
+                                  f" && GOBIN=/usr/local/bin /usr/local/go/bin/go install "
+                                  f"golang.org/x/tools/gopls@{GOPLS_VERSION}) || true")
                     .env({"PYTHONPATH": "/opt/kido", "KIDO_STATE_DIR": "/tmp/kido-state", "KIDO_LOOKUPS": "0",
-                          "PYTHONUNBUFFERED": "1"})
+                          "PYTHONUNBUFFERED": "1",
+                          "PATH": "/usr/local/go/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"})
                     .add_local_dir(str(KIDO_ROOT / "kido"), remote_path="/opt/kido/kido",
                                    ignore=["**/__pycache__", "**/*.pyc"]))
             return self._kido_image
@@ -328,7 +343,9 @@ class ModalBackend:
         sandbox = self._sandbox(self.kido_image(), self.agent_cpu, self.agent_memory, self.agent_timeout, **extra)
         try:
             self._write(sandbox, "/work/project.tar.gz", tarball)
-            self._write(sandbox, "/work/task.json", json.dumps({"task": task, "settings": settings, "validate": bool(validate),
+            # Grading data (hidden tests, reference patch) stays on the host.
+            agent_task = {key: value for key, value in task.items() if key != "grading"}
+            self._write(sandbox, "/work/task.json", json.dumps({"task": agent_task, "settings": settings, "validate": bool(validate),
                                                                "commands": environment is not None}))
             code, _, stderr = self._run(sandbox, "mkdir -p /work/repo && tar -xzf /work/project.tar.gz -C /work/repo "
                                                  "&& rm /work/project.tar.gz")
