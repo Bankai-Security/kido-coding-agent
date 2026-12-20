@@ -108,7 +108,9 @@ def prepare_script(task):
     return (f"find_workdir() {{\n{body}\n}}\n"
             "W=$(find_workdir) || exit 3\n"
             'echo "work directory: $W" >&2\n'
-            'cd "$W" && tar --exclude=./.git --exclude=node_modules -czf - .')
+            'excludes=()\n'
+            'if [[ "$W" -ef /workspace ]]; then excludes+=(--exclude=./fix.patch); fi\n'
+            'cd "$W" && tar --exclude=./.git --exclude=node_modules "${excludes[@]}" -czf - .')
 
 
 def evaluation_input(task, patch):

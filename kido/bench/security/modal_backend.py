@@ -113,7 +113,11 @@ class ModalBackend:
     def _write(self, sandbox, path, content):
         directory = path.rsplit("/", 1)[0] or "/"
         process = sandbox.exec("bash", "-c", f"mkdir -p {_shell_quote(directory)} && cat > {_shell_quote(path)}")
-        process.stdin.write(content if isinstance(content, bytes) else content.encode("utf-8"))
+        data = memoryview(content if isinstance(content, bytes) else content.encode("utf-8"))
+        chunk_size = 1024 * 1024  # Below the 2 MiB limit of Modal's smaller stdin transport.
+        for offset in range(0, len(data), chunk_size):
+            process.stdin.write(data[offset:offset + chunk_size])
+            process.stdin.drain()
         process.stdin.write_eof()
         process.stdin.drain()
         if process.wait() != 0:
