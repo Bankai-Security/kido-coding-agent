@@ -15,6 +15,18 @@
   - SDK errors go through Kido's retry handling, so waits honour `retry-after`, can be cancelled and are
     reported as `retry` events. HTTP 529 (overloaded) is now retried for every provider.
   - `kido serve` accepts `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` in place of `KIDO_API_KEY`.
+- Tree-sitter parsing (optional `treesitter` extra) for Java, C#, Go, Rust, JavaScript, TypeScript, C, C++,
+  Ruby, PHP and Scala, from the official grammar wheels (nothing is downloaded at run time):
+  - Symbols have their full line span and enclosing class or type (Go methods: their receiver).
+    `get_symbol_definition` returns the whole body, accepts `Class.method`, and lists other definitions
+    with the same name. `find_symbol` lists exact matches first.
+  - `find_references` returns the lines that use a name, grouped by file, with where it is defined. It
+    falls back to text search for languages without a grammar. Python gets the same, from `ast`.
+  - Syntax checks report parse errors (such as `int x = ;`) instead of only unbalanced brackets. They stay
+    warnings, so a grammar that lags new syntax cannot block an edit.
+  - Files with parse errors, and fragments, still get the line-based recognizer's symbols.
+  - The index schema changed. An existing index is rebuilt once, and files are re-analyzed when a grammar
+    is installed later.
 - Recovery when the model gets stuck:
   - `edit_file` failures say what to do next. A missing `old_text` explains how to add code; text
     that differs only in indentation is shown as it really appears, with its line; text found in

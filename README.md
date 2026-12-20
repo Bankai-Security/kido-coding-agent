@@ -122,8 +122,14 @@ Change sets that make a build pass by weakening tests are rejected. This covers:
 A workspace-specific SQLite index stores paths, languages, content hashes, symbols, imports and
 full-text search data (FTS5 when available). It covers source code, XML, Gradle, properties, shell
 scripts, Jenkinsfiles and Dockerfiles, and refreshes incrementally before each request. Python is
-analyzed with `ast`. Java, Kotlin, Scala and C# classes and methods, and other languages' symbols,
-use a lightweight line-based recognizer.
+analyzed with `ast`. With the optional `treesitter` extra, Java, C#, Go, Rust, JavaScript, TypeScript,
+C, C++, Ruby, PHP and Scala are parsed with tree-sitter:
+- symbols get their full span and the class or type that contains them;
+- `find_references` returns the exact lines that use a name, not text-search hits;
+- syntax checks report real parse errors instead of unbalanced brackets.
+
+Other languages, and installs without the extra, use a lightweight line-based recognizer. Each
+grammar comes from its official wheel, installed with Kido, so nothing is downloaded at run time.
 Retrieved context is ranked and kept within a fixed character budget.
 
 ### 7. Sessions and Workflow
@@ -310,6 +316,7 @@ flowchart LR
 python -m pip install -e .            # CLI
 python -m pip install -e ".[server]"  # CLI + kido serve
 python -m pip install -e ".[anthropic]"  # CLI + the Claude provider
+python -m pip install -e ".[treesitter]"  # CLI + tree-sitter symbols, references and syntax checks
 pipx install .                        # isolated executable install
 ```
 
