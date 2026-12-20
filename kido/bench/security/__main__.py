@@ -32,11 +32,16 @@ def _add_run_arguments(parser):
     model.add_argument("--reasoning-effort", help="OpenRouter reasoning effort (default: the model's own)")
     model.add_argument("--max-total-tokens", type=int, default=common.DEFAULT_BUDGET["max_total_tokens"],
                        help="Token cap per task (default %(default)s)")
+    model.add_argument("--max-steps", type=int, default=common.DEFAULT_BUDGET["max_steps"],
+                       help="Agent step cap per task (default %(default)s)")
     model.add_argument("--max-cost", type=float, default=5.0,
                        help="Stop starting new tasks once model spend reaches this many USD (default 5; 0 = no cap)")
     model.add_argument("--no-review", action="store_true", help="Skip Kido's self-review pass")
     model.add_argument("--submit-any-diff", action="store_true",
-                       help="Submit the workspace diff whatever Kido's status (default: only completed runs)")
+                       help="Submit the workspace diff whatever Kido's status, even guard_rejected or error")
+    model.add_argument("--only-finished", action="store_true",
+                       help="Submit only runs that completed (default: also runs that ran out of budget or gave "
+                            "up with a change that passes Kido's own checks)")
     infra = parser.add_argument_group("containers")
     infra.add_argument("--concurrency", type=int, default=4, help="Tasks in parallel (default 4)")
     infra.add_argument("--local-agent", action="store_true",
@@ -73,8 +78,9 @@ def settings_from(args):
     order = [p.strip() for p in args.provider_order.split(",") if p.strip()]
     return {"model": args.model, "provider_order": order, "allow_fallbacks": args.allow_fallbacks,
             "reasoning_effort": args.reasoning_effort, "self_review": not args.no_review,
-            "submit_any_diff": args.submit_any_diff, "policy": "remediation",
-            "budget": {"max_total_tokens": args.max_total_tokens}}
+            "submit_any_diff": args.submit_any_diff, "submit_unfinished": not args.only_finished,
+            "policy": "remediation",
+            "budget": {"max_total_tokens": args.max_total_tokens, "max_steps": args.max_steps}}
 
 
 def make_backend(args):

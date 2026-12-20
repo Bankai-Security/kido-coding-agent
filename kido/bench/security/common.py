@@ -18,13 +18,19 @@ OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1"
 DEFAULT_MODEL = "deepseek/deepseek-v4-flash-0731"
 DEFAULT_PROVIDER_ORDER = ("deepinfra",)
 
-# The headless defaults, with the token cap lowered so one task cannot cost more than a few cents.
-DEFAULT_BUDGET = {"max_total_tokens": 300000}
+# More room than the headless defaults (40 steps, 400k tokens): locating the vulnerable code from an
+# advisory alone can take many searches in a large Go or JavaScript repository, and each later request now
+# carries the model's earlier reasoning. At DeepInfra's prices the cap is still a few cents per task.
+DEFAULT_BUDGET = {"max_steps": 60, "max_total_tokens": 500000}
 
-# A patch is submitted only when Kido would have shipped it: the run completed, or completed with a
-# pipeline change proposed for review. Runs that ran out of budget, gave up, or were stopped by the
-# test-integrity guard submit nothing. --submit-any-diff submits whatever is on disk instead.
+# A patch is submitted when Kido shipped it: the run completed, or completed with a pipeline change
+# proposed for review. A run that ran out of budget or gave up is submitted too, by default, if it left a
+# change: such a result has already passed Kido's own hard checks (syntax, test integrity), since a
+# change that fails them ends as guard_rejected instead. Grading counts a missing patch as a failure, so
+# submitting it can only add solves. --only-finished keeps the strict rule; --submit-any-diff submits
+# whatever is on disk.
 SUBMIT_STATUSES = {"completed", "escalated"}
+UNFINISHED_STATUSES = {"budget_exhausted", "gave_up"}
 
 RESULT_MARKER = "KIDO_SECURITY_RESULT "
 
@@ -101,7 +107,8 @@ def solve(task, workspace, provider=None, settings=None, on_event=None):
     """Run Kido on one benchmark task in ``workspace`` and return a JSON-ready record.
 
     ``task`` holds ``id``, ``goal`` and ``evidence``. ``settings`` may hold ``budget``, ``policy``,
-    ``self_review``, ``submit_any_diff`` and the provider settings of ``provider_from_env``.
+    ``self_review``, ``submit_any_diff``, ``submit_unfinished`` (default true) and the provider settings
+    of ``provider_from_env``.
     """
     from kido.api import run_task
 
@@ -118,7 +125,8 @@ def solve(task, workspace, provider=None, settings=None, on_event=None):
                       on_event=on_event)
     seconds = round(time.monotonic() - started, 2)
     diff = workspace_diff(workspace)
-    submitted = bool(diff) and (settings.get("submit_any_diff") or result.status in SUBMIT_STATUSES)
+    unfinished = result.status in UNFINISHED_STATUSES and settings.get("submit_unfinished", True)
+    submitted = bool(diff) and (settings.get("submit_any_diff") or result.status in SUBMIT_STATUSES or unfinished)
     return {"id": task["id"], "status": result.status, "summary": (result.summary or "")[:4000],
             "steps": result.steps, "usage": result.usage, "agent_seconds": seconds,
             "review": (result.review or {}).get("verdict"),
@@ -127,4 +135,5 @@ def solve(task, workspace, provider=None, settings=None, on_event=None):
             "escalation": ({"path": result.escalation.get("path"), "reason": result.escalation.get("reason")}
                            if result.escalation else None),
             "changed_paths": [c["path"] for c in result.changed_files],
-            "diff": diff, "patch": diff if submitted else ""}
+            "diff": diff, "patch": diff if submitted else "",
+            "submitted_unfinished": bool(submitted and result.status in UNFINISHED_STATUSES)}

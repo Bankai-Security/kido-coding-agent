@@ -15,7 +15,7 @@ from unittest.mock import Mock
 from kido.bench.security import common, patcheval, vul4j
 from kido.bench.security.__main__ import main as cli
 from kido.bench.security.modal_backend import ModalBackend, extract
-from kido.bench.security.runner import PatchEvalBench, Vul4JBench, load_records, run
+from kido.bench.security.runner import PatchEvalBench, Vul4JBench, format_summary, load_records, run
 
 
 def tool(name, **arguments):
@@ -122,6 +122,28 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(record["changed_paths"], ["index.js"])
         self.assertIn("+const { execFile }", record["patch"])
         self.assertEqual(record["patch"], record["diff"])
+
+    def test_unfinished_run_with_a_checked_change_is_submitted_unless_strict(self):
+        task = {"id": "CVE-1", "goal": patcheval.GOAL, "evidence": "Command injection in trim()"}
+        for settings, submitted in (({}, True), ({"submit_unfinished": False}, False)):
+            with self.subTest(settings=settings), tempfile.TemporaryDirectory() as temp:
+                (Path(temp) / "index.js").write_text(VULNERABLE, encoding="utf-8")
+                script = [tool("edit_file", path="index.js", old_text=VULNERABLE, new_text=FIXED)]
+                record = common.solve(task, temp, provider=ScriptedProvider(script),
+                                      settings={"self_review": False, "budget": {"max_steps": 1}, **settings})
+                self.assertEqual(record["status"], "budget_exhausted")
+                self.assertTrue(record["diff"])
+                self.assertEqual(bool(record["patch"]), submitted)
+                self.assertEqual(record["submitted_unfinished"], submitted)
+
+    def test_unfinished_runs_are_counted_apart_in_the_summary(self):
+        summary = {"benchmark": "patcheval", "passed": 2, "scored": 3, "pass_rate": 2 / 3, "pass_rate_all": 2 / 3,
+                   "tasks": 3, "errors": 0, "by_language": {}, "categories": {}, "kido_status": {},
+                   "model_cost_usd": 0, "model_cost_per_task_usd": None, "cost_source": [],
+                   "modal_usd_estimate": 0, "median_prompt_tokens": None, "median_completion_tokens": None,
+                   "median_cache_read_tokens": None, "median_agent_seconds": None, "median_task_seconds": None,
+                   "submitted_unfinished": 2, "passed_unfinished": 1}
+        self.assertIn("1 of the passes came from 2 unfinished run(s)", format_summary(summary))
 
 
 class ProviderTests(unittest.TestCase):

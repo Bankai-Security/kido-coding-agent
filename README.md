@@ -629,8 +629,11 @@ repository holding one commit: the vulnerable code. Vul4J checkouts carry the hu
 clones carry the fixing commit, so the copy leaves out the `VUL4J/` directory and the original history.
 Advisory lookups are off.
 
-**Which patches count.** A patch is submitted only when Kido would have shipped it (status `completed` or
-`escalated`). `--submit-any-diff` changes that.
+**Which patches count.** A patch is submitted when Kido shipped it (status `completed` or `escalated`), and
+also, by default, when the run ran out of budget or gave up but left a change that passes Kido's own syntax
+and test-integrity checks. Grading counts a missing patch as a failure either way. `--only-finished`
+submits completed runs only; `--submit-any-diff` submits whatever is on disk. Each record says whether its
+patch came from an unfinished run (`submitted_unfinished`), so both rates can be reported.
 
 **Model.** OpenRouter, pinned to one provider (`deepseek/deepseek-v4-flash-0731` on DeepInfra by default), so a
 run does not mix prices or quantizations.
