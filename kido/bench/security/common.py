@@ -24,7 +24,9 @@ DEFAULT_PROVIDER_ORDER = ("deepinfra",)
 # More room than the headless defaults (40 steps, 400k tokens): locating the vulnerable code from an
 # advisory alone can take many searches in a large Go or JavaScript repository, and each later request now
 # carries the model's earlier reasoning. At DeepInfra's prices the cap is still a few cents per task.
-DEFAULT_BUDGET = {"max_steps": 60, "max_total_tokens": 500000}
+# The history is now sized from the model's context window (up to 240k characters, about 60k tokens, where it
+# was 60k characters), so each step resends more; the caps grew with it. Cache reads count at a tenth.
+DEFAULT_BUDGET = {"max_steps": 60, "max_total_tokens": 700000}
 
 # A patch is submitted when Kido shipped it: the run completed, or completed with a pipeline change
 # proposed for review. A run that ran out of budget or gave up is submitted too, by default, if it left a
@@ -33,7 +35,7 @@ DEFAULT_BUDGET = {"max_steps": 60, "max_total_tokens": 500000}
 # submitting it can only add solves. --only-finished keeps the strict rule; --submit-any-diff submits
 # whatever is on disk.
 # With run_command (--commands), each step can be a test run, so the model needs more of them.
-COMMAND_BUDGET = {"max_steps": 100, "max_total_tokens": 800000}
+COMMAND_BUDGET = {"max_steps": 100, "max_total_tokens": 1200000}
 
 SUBMIT_STATUSES = {"completed", "escalated"}
 UNFINISHED_STATUSES = {"budget_exhausted", "gave_up"}
@@ -209,6 +211,15 @@ def solve(task, workspace, provider=None, settings=None, on_event=None, validate
     if settings.get("strong_model"):
         strong_provider = provider_from_env({**settings, "model": settings["strong_model"],
                                              "provider_order": settings.get("strong_provider_order", [])})
+    planner_provider = None
+    if settings.get("planner_model"):
+        planner_provider = provider_from_env({**settings, "model": settings["planner_model"],
+                                              "provider_order": settings.get("planner_provider_order", [])})
+    attempt_providers = None
+    if settings.get("attempt_models"):
+        # Each attempt model on the main provider order (an empty order lets OpenRouter route).
+        attempt_providers = [provider if name == getattr(provider, "model", None) else
+                             provider_from_env({**settings, "model": name}) for name in settings["attempt_models"]]
     executor = command_executor(workspace, command_request) if command_request else None
     started = time.monotonic()
     result = run_task(workspace, task["goal"], evidence=task.get("evidence"),
@@ -218,7 +229,9 @@ def solve(task, workspace, provider=None, settings=None, on_event=None, validate
                       lookup_client=False,  # no advisory lookups: they could point at the upstream fix
                       on_event=on_event, validate=validate, reviewer_provider=reviewer_provider,
                       command_executor=executor, attempts=settings.get("attempts", 1),
-                      strong_provider=strong_provider, cancel_event=deadline_event)
+                      strong_provider=strong_provider, cancel_event=deadline_event,
+                      task_type=task.get("task_type"), attempt_providers=attempt_providers,
+                      planner_provider=planner_provider)
     if (deadline_event is not None and result.status == "cancelled"
             and (deadline_event.is_set() or time.monotonic() >= (settings.get("_worker_deadline") or float("inf")))):
         result.status = "budget_exhausted"
@@ -238,5 +251,8 @@ def solve(task, workspace, provider=None, settings=None, on_event=None, validate
             "changed_paths": [c["path"] for c in result.changed_files],
             "regression_test": result.regression_test, "test_comparison": result.test_comparison,
             "attempts": result.attempts, "chosen_attempt": result.chosen_attempt, "variants": result.variants,
+            "reproduction_checks": [{k: c.get(k) for k in ("kind", "exit_with_fix", "exit_without_fix")}
+                                    for c in result.reproduction_checks or []],
+            "build_check": result.build_check, "diagnostics": result.diagnostics,
             "diff": diff, "patch": diff if submitted else "",
             "submitted_unfinished": bool(submitted and result.status in UNFINISHED_STATUSES)}

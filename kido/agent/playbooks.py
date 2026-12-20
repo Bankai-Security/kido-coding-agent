@@ -87,6 +87,42 @@ PLAYBOOKS = [
 
 _COMPILED = [(title, cwes, re.compile(pattern, re.I), text) for title, cwes, pattern, text in PLAYBOOKS]
 
+# Code that each class of vulnerability usually lives in: the operation untrusted input must not reach
+# unchecked (the sink), or the guard that should stop it. Localization ranks lines that match these, in files
+# the task text already points at, above other lines there.
+SINKS = {
+    "Path traversal": r"\b(open|readFile\w*|createReadStream|writeFile\w*|sendFile|send_file|send_from_directory|"
+                      r"path\.(join|resolve)|os\.path\.join|filepath\.(Join|Clean)|extract(all)?|unzip|ZipEntry|getEntry|"
+                      r"new File|Paths\.get)\b",
+    "Command injection": r"\b(exec|execSync|spawn|spawnSync|system|popen|subprocess\.\w+|Runtime\.getRuntime|"
+                         r"ProcessBuilder|exec\.Command|child_process)\b|shell\s*=\s*True",
+    "Prototype pollution": r"__proto__|\bconstructor\b|\bprototype\b|\b(merge|extend|assign|deep\w*|clone|setPath|set)\s*\(|"
+                           r"\w+\s*\[\s*\w+\s*\]\s*=",
+    "ReDoS": r"\b(RegExp|re\.(compile|match|search|sub|fullmatch|findall)|regexp\.(MustCompile|Compile)|Pattern\.compile)\b|"
+             r"\(\?:?[^)]*[+*]\)[+*]",
+    "Server-side request forgery": r"\b(fetch|axios|requests\.(get|post|request)|urlopen|http\.(Get|Post|NewRequest)|"
+                                   r"HttpClient|urllib\w*|got|request|net\.Dial\w*)\s*\(",
+    "Cross-site scripting": r"innerHTML|outerHTML|dangerouslySetInnerHTML|\.html\(|document\.write|v-html|\|\s*safe\b|"
+                            r"mark_safe|Markup\(|template\.HTML|\b(escape|sanitize)\w*\s*\(",
+    "SQL and query injection": r"\b(query|execute|executemany|raw|cursor|prepare|createQuery|createStatement|"
+                               r"Statement|\$where|find(One)?)\s*\(|\bSELECT\b|\bINSERT\b|\bUPDATE\b|\bWHERE\b",
+    "Unsafe deserialization": r"pickle\.loads?|yaml\.(load|unsafe_load)|unserialize|ObjectInputStream|readObject|"
+                              r"Unmarshal|deserializ\w*|BinaryFormatter|\beval\s*\(|enableDefaultTyping|@type",
+    "XML external entities": r"DocumentBuilder\w*|SAXParser\w*|XMLInputFactory|XMLReader|etree|lxml|parseString|"
+                             r"xml\.dom|DOMParser|libxml\w*|resolve_entities|DTD",
+    "Open redirect": r"\bredirect\w*\s*\(|sendRedirect|\bLocation\b|location\.href|\bnext\b|return_?to|redirect_?(uri|url)",
+    "Missing authorization": r"\b(authori[sz]e\w*|permission\w*|is_?admin|has_?role|role|owner\w*|current_?user|"
+                             r"login_required|requireAuth\w*|middleware|session)\b",
+    "Memory safety": r"\b(memcpy|memmove|strcpy|strncpy|strcat|sprintf|malloc|realloc|alloca|copy_from_user|"
+                     r"unsafe|get_unchecked)\b|\[\s*\w+\s*[+-]\s*\w+\s*\]",
+}
+_SINKS = {title: re.compile(pattern) for title, pattern in SINKS.items()}
+
+
+def sinks(goal, evidence=""):
+    """``[(title, compiled pattern)]`` for the vulnerability classes the task names (see ``select``)."""
+    return [(title, _SINKS[title]) for title, _ in select(goal, evidence) if title in _SINKS]
+
 
 def select(goal, evidence=""):
     """The playbooks that match the task: CWE numbers first, then words. At most ``MAX_PLAYBOOKS``."""

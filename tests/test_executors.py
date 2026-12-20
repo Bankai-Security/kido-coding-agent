@@ -167,6 +167,7 @@ class RegressionTestTests(unittest.TestCase):
 
     def test_a_test_that_fails_without_the_fix_is_verified(self):
         result, provider = self.run_with([
+            tool("edit_file", path="app.py", old_text="return value.strip()", new_text="return (value or '').strip()"),  # sent twice: the first edit before any command is refused once (reproduce first)
             tool("edit_file", path="app.py", old_text="return value.strip()", new_text="return (value or '').strip()"),
             tool("create_file", path="tests/test_app.py", content=TEST),
             tool("verify_regression_test", command="pytest tests/test_app.py"),
@@ -178,19 +179,20 @@ class RegressionTestTests(unittest.TestCase):
         self.assertEqual((result.regression_test["exit_without_fix"], result.regression_test["exit_with_fix"]), (1, 0))
         self.assertEqual(result.regression_test["tests"], ["tests/test_app.py"])
         self.assertEqual((self.root / "app.py").read_bytes(), FIXED.encode())  # the fix is back on disk
-        observation = provider.requests[3][-1]["content"]
+        observation = provider.requests[4][-1]["content"]
         self.assertIn('"status":"verified"', observation)
 
     def test_a_test_that_passes_either_way_is_not_verified(self):
         result, provider = self.run_with([
+            tool("edit_file", path="app.py", old_text="return value.strip()", new_text="return (value or '').strip()"),  # sent twice: the first edit before any command is refused once (reproduce first)
             tool("edit_file", path="app.py", old_text="return value.strip()", new_text="return (value or '').strip()"),
             tool("create_file", path="tests/test_app.py", content=TEST),
             tool("verify_regression_test", command="pytest"),
             final("Done"), final("Done; see above")],
             lambda c, t: {"exit_code": 0, "output": "passed"})
         self.assertFalse(result.regression_test["verified"])
-        self.assertIn("does not exercise the problem", provider.requests[3][-1]["content"])
-        self.assertIn(REGRESSION_TEST_REQUEST, provider.requests[4][-1]["content"])
+        self.assertIn("does not exercise the problem", provider.requests[4][-1]["content"])
+        self.assertIn(REGRESSION_TEST_REQUEST, provider.requests[5][-1]["content"])
 
     def test_needs_a_test_file_and_restores_even_when_a_run_fails(self):
         def explode(command, timeout):
@@ -199,19 +201,20 @@ class RegressionTestTests(unittest.TestCase):
             return {"exit_code": 0, "output": ""}
 
         result, provider = self.run_with([
+            tool("edit_file", path="app.py", old_text="return value.strip()", new_text="return (value or '').strip()"),  # sent twice: the first edit before any command is refused once (reproduce first)
             tool("edit_file", path="app.py", old_text="return value.strip()", new_text="return (value or '').strip()"),
             tool("verify_regression_test", command="pytest"),
             tool("create_file", path="tests/test_app.py", content=TEST),
             tool("verify_regression_test", command="pytest"),
             final("Done"), final("Done; no test possible")], explode)
-        self.assertIn("No test file is changed", provider.requests[2][-1]["content"])
-        self.assertIn("engine crashed", provider.requests[4][-1]["content"])
+        self.assertIn("No test file is changed", provider.requests[3][-1]["content"])
+        self.assertIn("engine crashed", provider.requests[5][-1]["content"])
         self.assertEqual((self.root / "app.py").read_bytes(), FIXED.encode())
         self.assertEqual(result.status, "completed")
 
     def test_the_request_comes_once_and_never_without_an_executor(self):
         edit = tool("edit_file", path="app.py", old_text="return value.strip()", new_text="return (value or '').strip()")
-        result, provider = self.run_with([edit, final("Fixed"), final("Fixed; no harness")],
+        result, provider = self.run_with([edit, edit, final("Fixed"), final("Fixed; no harness")],
                                          lambda c, t: {"exit_code": 0, "output": ""})
         self.assertEqual(result.status, "completed")
         self.assertEqual(sum(REGRESSION_TEST_REQUEST in (m.get("content") or "") for m in provider.requests[-1]), 1)

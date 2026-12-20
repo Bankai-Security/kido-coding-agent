@@ -15,6 +15,7 @@ from pathlib import Path
 
 from kido import telemetry
 from kido.agent.engine import KidoAgent
+from kido.agent.context import history_budget
 from kido.agent.review import SelfReviewer
 from kido.tools.guard import check_test_weakening
 from kido.tools.syntax import check_syntax, format_errors
@@ -54,6 +55,12 @@ class RunResult:
     # With attempts > 1: one summary per attempt, and which one was kept (1-based).
     attempts: list = None
     chosen_attempt: int = None
+    # Verified add_check scripts: [{kind, command, verified, exit_with_fix, exit_without_fix}].
+    reproduction_checks: list = None
+    # The latest check_build result: status (ok, broken, unavailable) and the checks it ran.
+    build_check: dict = None
+    # How the run went, for evaluation: whether a check ran, and showed the problem, before the first edit.
+    diagnostics: dict = None
 
     def to_dict(self):
         return asdict(self)
@@ -144,6 +151,17 @@ REGRESSION_TEST_REQUEST = (
 COMPARE_TESTS_REQUEST = (
     "run the existing tests around the code you changed with compare_tests and fix any new failures it reports.")
 PROOF_ESCAPE = "If a step is not possible here, finish again and say why in your summary."
+CHECK_REQUEST = (
+    "save your reproduction with add_check(kind='reproduction'): a script that fails while the problem exists and "
+    "passes with your fix. Other attempts at this task are judged by it, and theirs judge yours.")
+BYPASS_REQUEST = (
+    "save a bypass check with add_check(kind='bypass'): a script that tries variants of the attack your fix must "
+    "also stop (other encodings, paths, payloads and entry points; the repair playbook lists common ones). It must "
+    "pass with your fix. Fixes that another attempt's bypass check gets through rank last.")
+BUILD_BROKEN = ("Your change breaks the build (check_build). Fix these errors before finishing; they are new with "
+                "your change:\n")
+# Times the finish gate sends a broken build back before it lets the run finish anyway.
+MAX_BUILD_FEEDBACK = 2
 
 
 def add_regression_test(description, test):
@@ -244,7 +262,8 @@ def finalize(agent, outcome, *, check_guard=True):
 def run_task(workspace, goal, *, evidence=None, policy=None, provider=None, budget=None, model=None,
              on_event=None, cancel_event=None, history=None, self_review=True, lookup_client=None,
              tool_calling=None, checkpoint=None, resume=None, validate=None, reviewer_model=None, reviewer_provider=None,
-             command_executor=None, attempts=1, strong_model=None, strong_provider=None):
+             command_executor=None, attempts=1, strong_model=None, strong_provider=None, task_type=None,
+             attempt_providers=None, planner_model=None, planner_provider=None):
     """Run Kido autonomously on ``workspace`` until it finishes or runs out of budget.
 
     ``policy`` is an EditPolicy, a mode name or a dict (see ``EditPolicy.from_dict``).
@@ -269,25 +288,51 @@ def run_task(workspace, goal, *, evidence=None, policy=None, provider=None, budg
     attempt passes every check that ran (with a command executor, after at least two attempts, so their
     verified regression tests can be run against each other's fixes: ``pooled_tests``). Cost grows with each
     attempt. Not with ``checkpoint``/``resume``.
+    ``task_type`` picks the system prompt and workflow: ``remediation`` (the default: CI, deployment and
+    dependency findings), ``security_fix`` (a vulnerability in the project's own code), ``bug_fix`` (an issue
+    report) or ``feature``. Typed tasks also get ranked suspect locations and an outline of those files.
+    ``attempt_providers`` (a list) gives attempt N the provider at N-1 (cycling), so attempts differ in model and
+    not only in temperature. With several attempts and a command executor, each attempt is asked to save its
+    reproduction (and, for ``security_fix``, a bypass check) with add_check; every attempt's checks then judge
+    every other attempt's fix, and a fix a bypass check gets through ranks last.
+    ``planner_model`` (on the trusted configured backend) or ``planner_provider`` plans the first steps: it
+    investigates without editing and writes the plan into the notes, and the regular model carries it out.
     """
     with telemetry.span("kido.run", policy=getattr(resolve_policy(policy), "mode", None), model=model,
                         resumed=bool(resume)) as active:
         if strong_model and strong_provider is None:
             from kido.configuration import build_provider, load_config
             strong_provider = build_provider(load_config(workspace, trust_workspace=False), strong_model)
+        if planner_model and planner_provider is None:
+            from kido.configuration import build_provider, load_config
+            planner_provider = build_provider(load_config(workspace, trust_workspace=False), planner_model)
+        extra = {"task_type": task_type, "planner_provider": planner_provider}
         arguments = (workspace, goal, evidence, policy, provider, budget, model, on_event, cancel_event,
                      history, self_review, lookup_client, tool_calling, checkpoint, resume, validate, reviewer_model,
                      reviewer_provider, command_executor, strong_provider)
         if int(attempts or 1) > 1:
             if checkpoint is not None or resume:
                 raise ValueError("attempts cannot be combined with checkpoint or resume")
-            result = _run_attempts(int(attempts), arguments, self_review=self_review, validate=validate)
+            result = _run_attempts(int(attempts), arguments, self_review=self_review, validate=validate,
+                                   attempt_providers=attempt_providers, **extra)
         else:
-            result = _run_task(*arguments[:-1], strong_provider=arguments[-1])
+            result = _run_task(*arguments[:-1], strong_provider=arguments[-1], **extra)
         telemetry.annotate(active, status=result.status, steps=result.steps,
                            total_tokens=result.usage.get("total_tokens"), cost_usd=result.usage.get("cost_usd"),
                            changed_files=len(result.changed_files))
         return result
+
+
+def model_context_tokens(provider):
+    """The provider's context window in tokens, or None: providers that know it have ``context_tokens()``."""
+    method = getattr(provider, "context_tokens", None)
+    if not callable(method):
+        return None
+    try:
+        tokens = method()
+    except Exception:
+        return None
+    return tokens if isinstance(tokens, int) and tokens > 0 else None
 
 
 FINISHED = {"completed": 2, "budget_exhausted": 1, "gave_up": 1}
@@ -296,18 +341,21 @@ VALIDATION_RANK = {"passed": 2, "unavailable": 1, None: 1, "failed": 0}
 ATTEMPT_TEMPERATURE = 0.7
 
 
-def attempt_score(result, pooled=0):
+def attempt_score(result, pooled=0, bypassed=0):
     """Rank an attempt using only Kido's own checks; higher is better.
 
     Changes that the guard, syntax checks or the project check rejected rank last. Then: the project check
-    passed; how many other attempts' verified regression tests this fix passes (``pooled``); the run
-    finished; its own regression test was verified; the review approved; the smaller diff."""
+    passed; the build check did not break; how many other attempts' bypass checks got through this fix
+    (``bypassed``, fewer is better); how many other attempts' verified regression tests and reproductions it
+    passes (``pooled``); the run finished; its own regression test was verified; the review approved; the
+    smaller diff."""
     if not result.changed_files or result.status not in FINISHED:
         return (0,)
     lines = sum(1 for change in result.changed_files for line in (change.get("diff") or "").splitlines()
                 if line[:1] in "+-" and not line.startswith(("+++", "---")))
     verdict = (result.review or {}).get("verdict")
-    return (1, VALIDATION_RANK.get((result.validation or {}).get("status"), 1), pooled, FINISHED[result.status],
+    return (1, VALIDATION_RANK.get((result.validation or {}).get("status"), 1),
+            (result.build_check or {}).get("status") != "broken", -bypassed, pooled, FINISHED[result.status],
             bool((result.regression_test or {}).get("verified")), verdict == "approve", verdict != "revise", -lines)
 
 
@@ -320,19 +368,23 @@ def _restore_paths(root, paths, own, original):
 
 
 def pooled_tests(workspace, results, states, executor, timeout=DEFAULT_TIMEOUT_POOL):
-    """Run every attempt's verified regression test against every other attempt's fix.
+    """Run every attempt's verified regression test and checks against every other attempt's fix.
 
-    A test that failed on the original code and passed on one attempt's fix is an independent check of the
-    others: the fix that passes the most of them most likely fixes the actual problem. Returns, per attempt,
-    ``(passed, run)`` over the other attempts' tests; ``(0, 0)`` when there are none to run. The workspace is
-    left at the original files."""
+    A test or reproduction that failed on the original code and passed on one attempt's fix is an independent
+    check of the others: the fix that passes the most of them most likely fixes the actual problem. A bypass
+    check (variants of an attack) that fails on another fix means that fix lets a variant through. Returns, per
+    attempt, ``(passed, run, bypassed)`` over the other attempts' oracles; ``(0, 0, 0)`` when there are none.
+    The workspace is left at the original files."""
     from kido.tools.guard import is_test_file
     oracles = []
     for index, result in enumerate(results):
         test = result.regression_test or {}
         files = [item for item in states[index] if is_test_file(item["path"]) and item.get("current") is not None]
         if test.get("verified") and test.get("command") and files:
-            oracles.append((index, test["command"], files))
+            oracles.append((index, test["command"], files, "test"))
+        for check in result.reproduction_checks or []:
+            if check.get("verified") and check.get("command"):
+                oracles.append((index, check["command"], [], check.get("kind") or "reproduction"))
     original = {item["path"]: item for state in states for item in state}
     if hasattr(executor, "attach"):
         executor.attach(Path(workspace), lambda: list(original))
@@ -341,22 +393,26 @@ def pooled_tests(workspace, results, states, executor, timeout=DEFAULT_TIMEOUT_P
         for index, result in enumerate(results):
             others = [oracle for oracle in oracles if oracle[0] != index]
             if not result.changed_files or not others:
-                scores.append((0, 0))
+                scores.append((0, 0, 0))
                 continue
             own = {item["path"]: item for item in states[index]}
             _write_files(workspace, states[index], "current")
-            passed = 0
-            for _, command, files in others:
+            passed = bypassed = run = 0
+            for _, command, files, kind in others:
                 _write_files(workspace, files, "current")
                 try:
                     outcome = executor(command, timeout)
                 except Exception:
                     outcome = None
-                if isinstance(outcome, dict) and outcome.get("exit_code") == 0 and not outcome.get("timed_out"):
-                    passed += 1
+                ok = isinstance(outcome, dict) and outcome.get("exit_code") == 0 and not outcome.get("timed_out")
+                if kind == "bypass":
+                    bypassed += isinstance(outcome, dict) and not ok
+                else:
+                    run += 1
+                    passed += ok
                 _restore_paths(workspace, [item["path"] for item in files], own, original)
             _write_files(workspace, states[index], "before")
-            scores.append((passed, len(others)))
+            scores.append((passed, run, bypassed))
     finally:
         _write_files(workspace, list(original.values()), "before")
         if hasattr(executor, "close"):
@@ -376,6 +432,8 @@ def _passes_everything(result, self_review, validate, commands):
 
 def _attempt_summary(number, result):
     return {"attempt": number, "status": result.status, "changed_paths": [c["path"] for c in result.changed_files],
+            "checks": [c.get("kind") for c in result.reproduction_checks or []],
+            "build_check": (result.build_check or {}).get("status"),
             "validation": (result.validation or {}).get("status"),
             "regression_test_verified": (result.regression_test or {}).get("verified"),
             "review": (result.review or {}).get("verdict"), "score": list(attempt_score(result)),
@@ -427,16 +485,20 @@ def _write_files(root, files, key):
             target.write_bytes(data)
 
 
-def _run_attempts(count, arguments, *, self_review, validate):
+def _run_attempts(count, arguments, *, self_review, validate, attempt_providers=None, task_type=None,
+                  planner_provider=None):
     """Several independent runs from the same original files; the best by ``attempt_score`` is left on disk."""
     (workspace, goal, evidence, policy, provider, budget, model, on_event, cancel_event, history, review,
      lookup_client, tool_calling, checkpoint, resume, validate_, reviewer_model, reviewer_provider, executor,
      strong) = arguments
     commands = executor is not None
     results, states, summaries = [], [], []
-    temperature = getattr(provider, "temperature", None)
+    providers = list(attempt_providers or []) or [provider]
+    temperatures = {id(p): getattr(p, "temperature", None) for p in providers}
     try:
         for number in range(1, count + 1):
+            current = providers[(number - 1) % len(providers)]
+            temperature = temperatures[id(current)]
             if on_event:
                 on_event("attempt", {"attempt": number, "of": count})
             attempt_goal = goal
@@ -445,17 +507,19 @@ def _run_attempts(count, arguments, *, self_review, validate):
                 attempt_goal += ("\n\nEarlier attempts at this task were discarded: " + " ".join(
                     f"attempt {s['attempt']} changed {', '.join(s['changed_paths']) or 'nothing'} and {_why_discarded(s)}."
                     for s in summaries) + " Work from your own investigation and consider other explanations.")
-                if isinstance(temperature, (int, float)):
-                    provider.temperature = max(temperature, ATTEMPT_TEMPERATURE)
+                if isinstance(temperature, (int, float)) and len(providers) == 1:
+                    current.temperature = max(temperature, ATTEMPT_TEMPERATURE)
             kept = []
-            result = _run_task(Path(workspace), attempt_goal, evidence, policy, provider, budget, model, on_event,
+            result = _run_task(Path(workspace), attempt_goal, evidence, policy, current, budget, model, on_event,
                                cancel_event, history, review, lookup_client, tool_calling, None, None, validate_,
-                               reviewer_model, reviewer_provider, executor, keep=kept, strong_provider=strong)
+                               reviewer_model, reviewer_provider, executor, keep=kept, strong_provider=strong,
+                               task_type=task_type, pool_checks=commands, planner_provider=planner_provider)
+            summary_model = getattr(current, "model", None)
             state = kept[0] if kept else []
             _write_files(workspace, state, "before")  # the next attempt starts from the original files
             results.append(result)
             states.append(state)
-            summaries.append(_attempt_summary(number, result))
+            summaries.append({**_attempt_summary(number, result), **({"model": summary_model} if summary_model else {})})
             if on_event:
                 on_event("attempt_result", summaries[-1])
             # With commands, a second attempt is always made: its regression test is the independent check
@@ -465,15 +529,17 @@ def _run_attempts(count, arguments, *, self_review, validate):
             if cancel_event is not None and cancel_event.is_set():
                 break
     finally:
-        if isinstance(temperature, (int, float)):
-            provider.temperature = temperature
-    pooled = [(0, 0)] * len(results)
+        for item in providers:
+            if isinstance(temperatures[id(item)], (int, float)):
+                item.temperature = temperatures[id(item)]
+    pooled = [(0, 0, 0)] * len(results)
     if commands and len([r for r in results if r.changed_files]) > 1:
         pooled = pooled_tests(workspace, results, states, executor)
-        for summary, (passed, run) in zip(summaries, pooled):
+        for summary, (passed, run, bypassed) in zip(summaries, pooled):
             summary["pooled_tests"] = {"passed": passed, "run": run}
-            summary["score"] = list(attempt_score(results[summary["attempt"] - 1], passed))
-    best = max(range(len(results)), key=lambda i: (attempt_score(results[i], pooled[i][0]), -i))
+            summary["bypassed"] = bypassed
+            summary["score"] = list(attempt_score(results[summary["attempt"] - 1], passed, bypassed))
+    best = max(range(len(results)), key=lambda i: (attempt_score(results[i], pooled[i][0], pooled[i][2]), -i))
     _write_files(workspace, states[best], "current")
     chosen = results[best]
     chosen.usage = _sum_usage([r.usage for r in results])
@@ -483,7 +549,8 @@ def _run_attempts(count, arguments, *, self_review, validate):
 
 def _run_task(workspace, goal, evidence, policy, provider, budget, model, on_event, cancel_event, history,
               self_review, lookup_client, tool_calling, checkpoint, resume, validate, reviewer_model, reviewer_provider,
-              command_executor=None, keep=None, strong_provider=None):
+              command_executor=None, keep=None, strong_provider=None, task_type=None, pool_checks=False,
+              planner_provider=None):
     workspace = Path(workspace)
     resolved = resolve_policy(policy)
     merged_budget = {**DEFAULT_HEADLESS_BUDGET, **(budget or {})}
@@ -492,11 +559,19 @@ def _run_task(workspace, goal, evidence, policy, provider, budget, model, on_eve
         agent = KidoAgent(root=workspace, provider=provider, permission_prompt=resolved.approver(), mode="agent",
                           model=model, policy=resolved, budget=merged_budget, autonomous=True,
                           trust_workspace=False, lookup_client=lookup_client, tool_calling=tool_calling,
-                          command_executor=command_executor)
+                          command_executor=command_executor, task_type=task_type)
+        if "history_char_budget" not in (budget or {}):
+            # Sized from the model's context window when the provider knows it (see history_budget).
+            agent.budget["history_char_budget"] = history_budget(model_context_tokens(agent.provider),
+                                                                 agent.budget["history_char_budget"])
         if strong_provider is not None:
             if hasattr(strong_provider, "max_tokens") and merged_budget.get("max_output_tokens"):
                 strong_provider.max_tokens = int(merged_budget["max_output_tokens"])
             agent.strong_provider = strong_provider
+        if planner_provider is not None:
+            if hasattr(planner_provider, "max_tokens") and merged_budget.get("max_output_tokens"):
+                planner_provider.max_tokens = int(merged_budget["max_output_tokens"])
+            agent.planner_provider = planner_provider
         if history:
             agent.history = list(history)
         if cancel_event is not None:
@@ -512,12 +587,17 @@ def _run_task(workspace, goal, evidence, policy, provider, budget, model, on_eve
         regression = agent.registry.tools.get("verify_regression_test")
         comparison = agent.registry.tools.get("compare_tests")
         variants = agent.registry.tools.get("find_variants")
+        checks_tool = agent.registry.tools.get("add_check")
+        build = agent.registry.tools.get("check_build")
+        build_feedback = (resume or {}).get("build_feedback", 0)
+        built_for = None  # the change set the build check last ran on, so an unchanged one is not rebuilt
         save = None
         if checkpoint is not None:
             def save(snapshot):
                 checkpoint({**snapshot, "files": file_state(agent), "proposals": pipeline_proposals(agent),
                             "checked_candidate": candidate, "correction_requested": correction_requested,
-                            "test_requested": test_requested, "variant_leads": variant_leads})
+                            "test_requested": test_requested, "variant_leads": variant_leads,
+                            "build_feedback": build_feedback})
         if self_review and reviewer_model and reviewer_provider is None:
             from kido.configuration import build_provider, load_config
             reviewer_provider = build_provider(load_config(workspace, trust_workspace=False), reviewer_model)
@@ -526,11 +606,25 @@ def _run_task(workspace, goal, evidence, policy, provider, budget, model, on_eve
         validation = None
 
         def check_candidate(answer):
-            nonlocal candidate, validation, correction_requested, test_requested, variant_leads
+            nonlocal candidate, validation, correction_requested, test_requested, variant_leads, build_feedback, built_for
             changes = collect_changes(agent)
             hard_errors = check_test_weakening(changes) or [
                 c for c in syntax_checks(changes) if c["hard"] and not c["ok"]]
             steps_left = agent.budget["max_steps"] - agent.last_step
+            change_key = hashlib.sha256(repr([(c["path"], c.get("after")) for c in changes]).encode()).hexdigest()
+            if (build is not None and changes and not hard_errors and build_feedback < MAX_BUILD_FEEDBACK
+                    and steps_left > 2 and change_key != built_for):
+                # Compile and type-check what is about to be submitted; only errors the change adds count.
+                built_for = change_key
+                try:
+                    built = build.execute()
+                except Exception:
+                    built = {}
+                if built.get("status") == "broken":
+                    build_feedback += 1
+                    errors = [e for r in built.get("results", []) for e in r.get("new_errors", [])]
+                    output = next((r.get("output") for r in built.get("results", []) if r.get("output")), "")
+                    return BUILD_BROKEN + ("\n".join("- " + e for e in errors[:15]) or str(output)[-2000:])
             if variants is not None and changes and not hard_errors and variant_leads is None and steps_left > 4:
                 # Asked once, before the regression test, so a test can cover every instance the fix reaches.
                 try:
@@ -547,6 +641,11 @@ def _run_task(workspace, goal, evidence, policy, provider, budget, model, on_eve
                     missing.append(REGRESSION_TEST_REQUEST)
                 if comparison is not None and (comparison.last or {}).get("status") != "no_new_failures":
                     missing.append(COMPARE_TESTS_REQUEST)
+                if pool_checks and checks_tool is not None:
+                    if not checks_tool.verified("reproduction"):
+                        missing.append(CHECK_REQUEST)
+                    if task_type == "security_fix" and not checks_tool.verified("bypass"):
+                        missing.append(BYPASS_REQUEST)
                 if missing:
                     test_requested = True
                     return "Before finishing:\n" + "\n".join("- " + item for item in missing) + "\n" + PROOF_ESCAPE
@@ -593,6 +692,14 @@ def _run_task(workspace, goal, evidence, policy, provider, budget, model, on_eve
         result.variants = variant_leads or None
         if comparison is not None and comparison.last:
             result.test_comparison = dict(comparison.last)
+        if checks_tool is not None and checks_tool.verified():
+            result.reproduction_checks = [dict(c) for c in checks_tool.verified()]
+        if build is not None and build.last:
+            result.build_check = dict(build.last)
+        progress = agent.progress or {}
+        result.diagnostics = {"checked_before_edit": bool(progress.get("checked_before_edit")),
+                              "reproduced_before_edit": bool(progress.get("reproduced")),
+                              "edited": bool(progress.get("ever_edited"))}
         if reviewer is not None and not (candidate and failed_revision):
             result.review, result.pr_description = reviewer.review, reviewer.pr_description
             if result.pr_description and result.regression_test:

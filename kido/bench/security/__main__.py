@@ -4,7 +4,8 @@
     python -m kido.bench.security patcheval --dataset patcheval_verified.json --ids CVE-2021-23376 \\
         --control empty --out runs/grader-check
     python -m kido.bench.security vul4j --sample 2 --out runs/pilot-vul4j --max-cost 1
-    python -m kido.bench.security swebench --sample 10 --commands --out runs/pilot-swe --dry-run
+    python -m kido.bench.security swebench --sample 10 --out runs/pilot-swe --dry-run
+    python -m kido.bench.security patcheval --dataset patcheval_verified.json --no-commands --out runs/blind
     python -m kido.bench.security report runs/pilot
 """
 
@@ -16,6 +17,16 @@ from pathlib import Path
 from kido.bench.security import common, patcheval, swe, vul4j
 from kido.bench.security.runner import BENCHES, format_summary, report, run
 
+# Benchmarks whose tasks can run Kido's commands in a network-less copy of the task container. They get
+# run_command unless --no-commands: reproducing the problem and checking the fix is most of what makes a
+# patch right. A Vul4J container needs the network to fetch the project's dependencies.
+COMMAND_BENCHES = {"patcheval", "swebench"}
+# Attempts per task when Kido can run commands: two, so each attempt's reproduction and bypass checks judge the
+# other's fix. Without commands there is nothing to judge attempts by but Kido's own review, so one.
+COMMAND_ATTEMPTS = 2
+# --eval: a fixed evaluation set, this many tasks sampled with --seed (default 0), so runs stay comparable.
+EVAL_SAMPLE = 30
+
 
 def _add_run_arguments(parser):
     parser.add_argument("--out", required=True, help="Run directory (results.jsonl, summary.json, submission)")
@@ -24,6 +35,9 @@ def _add_run_arguments(parser):
     pick.add_argument("--sample", type=int, help="Random sample of this size (PatchEval: stratified by language; SWE-bench: by repository)")
     pick.add_argument("--seed", type=int, default=0, help="Seed for --sample (default 0)")
     pick.add_argument("--limit", type=int, help="Only the first N tasks")
+    pick.add_argument("--eval", action="store_true",
+                      help=f"The fixed evaluation set: {EVAL_SAMPLE} tasks sampled with --seed (default 0), unless "
+                           "--ids or --sample is given. Use the same seed to compare runs")
     model = parser.add_argument_group("model")
     model.add_argument("--model", default=common.DEFAULT_MODEL, help=f"OpenRouter model (default {common.DEFAULT_MODEL})")
     model.add_argument("--reviewer-model", help="Optional separate OpenRouter model for patch review")
@@ -31,23 +45,31 @@ def _add_run_arguments(parser):
     model.add_argument("--strong-model", help="Optional stronger OpenRouter model that takes over for a few steps "
                                               "when Kido is stuck (fixes keep failing, or the project check fails)")
     model.add_argument("--strong-provider-order", default="", help="Optional provider order for the strong model")
+    model.add_argument("--planner-model", help="Optional OpenRouter model that plans each task's first steps (no edits) "
+                                               "and writes the plan into the notes; --model carries it out")
+    model.add_argument("--planner-provider-order", default="", help="Optional provider order for the planner")
+    model.add_argument("--attempt-models", default="",
+                       help="Comma-separated OpenRouter models for successive attempts (attempt N uses the Nth, "
+                            "cycling), so attempts differ in model. Default: --model for every attempt")
     model.add_argument("--provider-order", default=",".join(common.DEFAULT_PROVIDER_ORDER),
                        help="OpenRouter providers to use, in order (default deepinfra). Empty: let OpenRouter route")
     model.add_argument("--allow-fallbacks", action="store_true",
                        help="Let OpenRouter fall back to providers outside --provider-order")
     model.add_argument("--reasoning-effort", help="OpenRouter reasoning effort (default: the model's own)")
     model.add_argument("--max-total-tokens", type=int,
-                       help=f"Token cap per task (default {common.DEFAULT_BUDGET['max_total_tokens']}, "
-                            f"{common.COMMAND_BUDGET['max_total_tokens']} with --commands)")
+                       help=f"Token cap per task (default {common.COMMAND_BUDGET['max_total_tokens']} with "
+                            f"commands, {common.DEFAULT_BUDGET['max_total_tokens']} without)")
     model.add_argument("--max-steps", type=int,
-                       help=f"Agent step cap per task (default {common.DEFAULT_BUDGET['max_steps']}, "
-                            f"{common.COMMAND_BUDGET['max_steps']} with --commands)")
-    model.add_argument("--commands", action="store_true",
+                       help=f"Agent step cap per task (default {common.COMMAND_BUDGET['max_steps']} with "
+                            f"commands, {common.DEFAULT_BUDGET['max_steps']} without)")
+    model.add_argument("--commands", action=argparse.BooleanOptionalAction, default=None,
                        help="Give Kido run_command: shell commands in a network-less copy of the task's container, "
-                            "with the grading files and Git history removed (PatchEval and SWE-bench)")
-    model.add_argument("--attempts", type=int, default=1,
+                            "with the grading files and Git history removed. On by default for PatchEval and "
+                            "SWE-bench; --no-commands patches without running anything. Not available for Vul4J")
+    model.add_argument("--attempts", type=int,
                        help="Up to this many independent fixes per task, keeping the best by Kido's own checks "
-                            "(never the grader). Stops early when one passes them all. Multiplies cost (default 1)")
+                            "(never the grader). Stops early when one passes them all. Multiplies cost (default "
+                            f"{COMMAND_ATTEMPTS} with commands, so their checks judge each other's fixes; 1 without)")
     model.add_argument("--max-cost", type=float, default=5.0,
                        help="Stop starting new tasks once model spend reaches this many USD (default 5; 0 = no cap)")
     model.add_argument("--max-modal-cost", type=float, default=0,
@@ -65,7 +87,8 @@ def _add_run_arguments(parser):
     infra.add_argument("--local-agent", action="store_true",
                        help="Run Kido in this process instead of a Modal container (needs KIDO_API_KEY here)")
     infra.add_argument("--agent-timeout", type=int,
-                       help="Agent container lifetime, seconds (default 1800, 3600 with --commands; times --attempts)")
+                       help="Agent container lifetime, seconds (default 3600 with commands, 1800 without; "
+                            "times --attempts)")
     infra.add_argument("--no-egress-lock", action="store_true",
                        help="Let the agent container reach any host (default: only openrouter.ai)")
     infra.add_argument("--app", default="kido-security-bench", help="Modal app name")
@@ -102,6 +125,23 @@ def build_parser():
     return parser
 
 
+def commands_enabled(args):
+    """--commands or --no-commands if given, else on for the benchmarks that support commands."""
+    if args.commands is not None:
+        return args.commands
+    return args.command in COMMAND_BENCHES
+
+
+def attempts_for(args):
+    if args.attempts is not None:
+        return max(1, args.attempts)
+    return COMMAND_ATTEMPTS if commands_enabled(args) else 1
+
+
+def _order(text):
+    return [p.strip() for p in (text or "").split(",") if p.strip()]
+
+
 def settings_from(args):
     order = [p.strip() for p in args.provider_order.split(",") if p.strip()]
     return {"reviewer_model": args.reviewer_model, "strong_model": args.strong_model,
@@ -110,23 +150,28 @@ def settings_from(args):
             "model": args.model, "provider_order": order, "allow_fallbacks": args.allow_fallbacks,
             "reasoning_effort": args.reasoning_effort, "self_review": not args.no_review,
             "submit_any_diff": args.submit_any_diff, "submit_unfinished": not args.only_finished,
-            "policy": "remediation", "commands": args.commands, "attempts": max(1, args.attempts),
+            "policy": "remediation", "commands": commands_enabled(args), "attempts": attempts_for(args),
+            "planner_model": getattr(args, "planner_model", None),
+            "planner_provider_order": _order(getattr(args, "planner_provider_order", "")),
+            "attempt_models": _order(getattr(args, "attempt_models", "")),
             "budget": {key: value for key, value in (("max_total_tokens", args.max_total_tokens),
                                                      ("max_steps", args.max_steps)) if value is not None}}
 
 
 def effective_budget(args):
-    return {**(common.COMMAND_BUDGET if args.commands else common.DEFAULT_BUDGET), **settings_from(args)["budget"]}
+    return {**(common.COMMAND_BUDGET if commands_enabled(args) else common.DEFAULT_BUDGET), **settings_from(args)["budget"]}
 
 
 def make_backend(args):
     from kido.bench.security.modal_backend import ModalBackend
     return ModalBackend(app_name=args.app, secret_name=args.secret, local_agent=args.local_agent,
-                        agent_timeout=args.agent_timeout or (3600 if args.commands else 1800) * max(1, args.attempts),
+                        agent_timeout=args.agent_timeout or (3600 if commands_enabled(args) else 1800) * attempts_for(args),
                         egress_lock=not args.no_egress_lock)
 
 
 def load_tasks(args, backend_factory):
+    if getattr(args, "eval", False) and not args.ids and not args.sample:
+        args.sample = EVAL_SAMPLE
     if args.command == "patcheval":
         samples = patcheval.select(patcheval.load_dataset(args.dataset), args.ids, args.sample, args.seed, args.limit)
         return [patcheval.task(s) for s in samples]
@@ -175,7 +220,7 @@ def main(argv=None):
             backend.append(make_backend(args))
         return backend[0]
 
-    if args.commands and args.command == "vul4j":
+    if args.commands and args.command not in COMMAND_BENCHES:
         raise SystemExit("--commands supports PatchEval and SWE-bench only: a Vul4J container needs the network to "
                          "fetch the project's dependencies, and with it a command could fetch the fixed release")
     tasks = load_tasks(args, backend_factory)
@@ -191,14 +236,20 @@ def main(argv=None):
                   f"tokens and {effective_budget(args)['max_steps']} steps per task; spend cap {'$' + str(max_cost) if max_cost else 'none'}")
             print(f"agent: {'this process' if args.local_agent else 'Modal container'}"
                   f"{'' if args.local_agent or args.no_egress_lock else ' (network: openrouter.ai only)'}")
-            if args.commands:
+            if commands_enabled(args):
                 print("commands: run_command in a network-less copy of each task's container")
+            else:
+                print("commands: none; Kido patches without running anything")
             if args.strong_model:
                 print(f"strong model {args.strong_model}: takes over for a few steps when Kido is stuck; its "
                       "calls count toward the same token cap")
-            if args.attempts > 1:
-                print(f"attempts: up to {args.attempts} per task, each with the budget above; cost can grow "
-                      f"up to {args.attempts}x")
+            attempts = attempts_for(args)
+            if attempts > 1:
+                models = settings["attempt_models"]
+                print(f"attempts: up to {attempts} per task, each with the budget above; cost can grow "
+                      f"up to {attempts}x" + (f"; models {', '.join(models)} in turn" if models else ""))
+            if settings["planner_model"]:
+                print(f"planner {settings['planner_model']}: plans the first steps of each task")
         if args.max_modal_cost:
             print(f"Modal spend cap ${args.max_modal_cost} (estimated)")
         print(f"{args.concurrency} in parallel; results in {args.out}")
