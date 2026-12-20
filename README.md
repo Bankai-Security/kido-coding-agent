@@ -375,6 +375,8 @@ endpoint, model or API key.
 | `lookups` | `true` | Enable OSV and package-registry lookups (see [Security Model](#security-model)) |
 | `tool_calling` | `auto` | `auto` (native for `openai`/`openrouter`, JSON otherwise), `native` or `json` |
 | `session_persistence` | `true` | Store conversations locally |
+| `price_input` / `price_output` | none | Dollars per million prompt and completion tokens, for `usage.cost_usd`. Not read from a workspace `.kido.toml` in headless runs |
+| `price_cache_read` / `price_cache_write` | `price_input` | Dollars per million prompt tokens read from or written to a provider's cache |
 
 | Environment variable | Purpose |
 | --- | --- |
@@ -386,6 +388,9 @@ endpoint, model or API key.
 | `KIDO_LOOKUPS` | Set to `0` to disable OSV and registry lookups |
 | `PORT` / `KIDO_PORT` | Port for `kido serve` (Railway and similar platforms set `PORT`) |
 | `KIDO_HOST` | Address for `kido serve` (`0.0.0.0` in the container image; `::` for IPv6 private networks) |
+| `KIDO_PRICE_INPUT` / `KIDO_PRICE_OUTPUT` / `KIDO_PRICE_CACHE_READ` / `KIDO_PRICE_CACHE_WRITE` | Override the prices above |
+| `KIDO_AUTO_RESUME` | Set to `0` so that `kido serve` does not resume interrupted runs at startup (they wait for `/resume`) |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Export OpenTelemetry traces from `kido serve` over OTLP/HTTP (needs the `otel` extra; other `OTEL_*` variables apply) |
 
 
 ### Claude
@@ -428,7 +433,7 @@ result.status          # completed | no_change | escalated | guard_rejected | ga
 result.changed_files   # [{path, op, diff, content, before_sha}]
 result.escalation      # proposed CI pipeline change, if any
 result.violations      # test-integrity guard findings
-result.usage           # model_calls, prompt_tokens, completion_tokens, total_tokens, estimated
+result.usage           # model_calls, prompt_tokens, completion_tokens, total_tokens, estimated, cost_usd, cost_source
 result.checks          # per-file syntax results: [{path, ok, kind, errors, hard}]
 result.review          # {verdict: approve | revise | unavailable, issues, revisions}
 result.pr_description  # markdown PR body, when the review succeeded
@@ -458,10 +463,33 @@ Every endpoint except health requires `Authorization: Bearer <token>`.
 | `POST` | `/v1/runs/{id}/messages` | Send the next turn of an interactive session |
 | `POST` | `/v1/runs/{id}/approvals` | `{change_id, decision: approve \| reject \| session}` |
 | `POST` | `/v1/runs/{id}/cancel` | Stop a run or close a session |
+| `POST` | `/v1/runs/{id}/resume` | Continue an `interrupted` run: `{repo: {token}}` for a private repository |
 
 Finished results are saved under `KIDO_STATE_DIR` for 24 hours, so a caller can still collect
-them after the service restarts. Runs that were still in progress when the service stopped are
-lost and should be started again.
+them after the service restarts.
+
+**Restarts.** Remediation and pipeline runs save a checkpoint after every step. A checkpoint holds the run's
+request without its fetch token, the conversation, and each changed file. When the service starts, every
+run that was in progress becomes `interrupted` and is resumed:
+
+- Kido re-clones the exact commit, puts the changed files back and continues from the next step, so the
+  caller keeps the same run ID.
+- A private repository cannot be fetched without its token, which is never stored. Such a run stays
+  `interrupted` until the caller sends `POST /v1/runs/{id}/resume` with `repo.token`.
+- Event IDs of a resumed run jump forward, so a client reconnecting with `Last-Event-ID` receives only new
+  events. Events from before the restart are not replayed.
+- Interactive sessions are not checkpointed, because their approvals wait on a person. They are lost on a
+  restart.
+
+Checkpoints live next to results, so without a persistent `KIDO_STATE_DIR` they do not survive a container
+restart.
+
+**Cost and tracing.** `usage.cost_usd` is what a run cost: the provider's own figure where it reports one
+(OpenRouter does), otherwise computed from the configured `price_*` settings, otherwise `null`. Each finished
+run is logged with its tokens and cost. With the `otel` extra and `OTEL_EXPORTER_OTLP_ENDPOINT` set, `kido serve`
+exports OpenTelemetry spans for each run, clone, step, model call and tool call. Spans carry IDs, counts,
+statuses and tool names, never goals, evidence, paths or file contents. Running under
+`opentelemetry-instrument` also works.
 
 A container image is available through the included `Dockerfile`:
 
@@ -502,8 +530,9 @@ routing traffic, and restarts the service if it crashes. The service listens on 
    and keeps state in a temporary directory instead.
 5. Point Bankai at the service: its URL plus the same `KIDO_SERVICE_TOKEN`.
 
-Runs that are in progress when Railway redeploys or restarts the service are lost, and Bankai should
-start them again. Finished results are kept for 24 hours. OpenRouter's activity page lists Kido's calls
+Runs in progress when Railway redeploys or restarts the service are resumed from their last checkpoint
+if a volume holds `KIDO_STATE_DIR` (step 4). Otherwise they are lost, and Bankai should start them again.
+Finished results are kept for 24 hours. OpenRouter's activity page lists Kido's calls
 under the app name "Kido".
 
 ---

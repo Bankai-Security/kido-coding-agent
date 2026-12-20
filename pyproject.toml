@@ -16,6 +16,7 @@ anthropic = ["anthropic>=2.23,<3"]
 treesitter = ["tree-sitter>=0.23", "tree-sitter-java", "tree-sitter-c-sharp", "tree-sitter-go", "tree-sitter-rust",
               "tree-sitter-javascript", "tree-sitter-typescript", "tree-sitter-c", "tree-sitter-cpp",
               "tree-sitter-ruby", "tree-sitter-php", "tree-sitter-scala"]
+otel = ["opentelemetry-api>=1.20", "opentelemetry-sdk>=1.20", "opentelemetry-exporter-otlp-proto-http>=1.20"]
 
 [project.scripts]
 kido = "kido.cli:main"

@@ -8,10 +8,12 @@ Kido never commits or pushes. The caller owns version control: it takes
 ``RunResult.changed_files`` and writes them wherever they belong.
 """
 
+import base64
 import hashlib
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from kido import telemetry
 from kido.agent.engine import KidoAgent
 from kido.agent.review import SelfReviewer
 from kido.tools.guard import check_test_weakening
@@ -78,6 +80,47 @@ def collect_changes(agent):
             "after": after_text,
         })
     return changes
+
+
+def _encode(data):
+    return base64.b64encode(data).decode("ascii") if data is not None else None
+
+
+def _decode(text):
+    return base64.b64decode(text) if text is not None else None
+
+
+def file_state(agent):
+    """Each changed file's original and current bytes, so a resumed run can rebuild its workspace."""
+    root = agent.registry.workspace.root
+    first = {}
+    for entry in agent.registry.changes.journal:
+        first.setdefault(entry["path"], entry)
+    files = []
+    for path, entry in first.items():
+        target = root / path
+        files.append({"path": path, "existed": entry["existed"],
+                      "before": _encode(entry["before_bytes"]) if entry["existed"] else None,
+                      "current": _encode(target.read_bytes()) if target.is_file() else None})
+    return files
+
+
+def restore_file_state(agent, files):
+    """Put a checkpoint's files back on disk and in the change journal, so the net change set is unchanged.
+    Paths go through the workspace boundary, like any edit."""
+    workspace = agent.registry.workspace
+    for item in files:
+        target = workspace.resolve(item["path"])
+        current = _decode(item.get("current"))
+        if current is None:
+            if target.is_file():
+                target.unlink()
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(current)
+        agent.registry.changes.journal.append({
+            "path": workspace.relative(target), "operation": "restore", "existed": bool(item["existed"]),
+            "before_bytes": _decode(item.get("before")), "diff": ""})
 
 
 def public_changes(changes):
@@ -163,7 +206,7 @@ def finalize(agent, outcome, *, check_guard=True):
 
 def run_task(workspace, goal, *, evidence=None, policy=None, provider=None, budget=None, model=None,
              on_event=None, cancel_event=None, history=None, self_review=True, lookup_client=None,
-             tool_calling=None):
+             tool_calling=None, checkpoint=None, resume=None):
     """Run Kido autonomously on ``workspace`` until it finishes or runs out of budget.
 
     ``policy`` is an EditPolicy, a mode name or a dict (see ``EditPolicy.from_dict``).
@@ -171,7 +214,21 @@ def run_task(workspace, goal, *, evidence=None, policy=None, provider=None, budg
     ``history`` is an optional list of earlier chat messages to continue from.
     ``self_review`` adds one review pass over the final diff (and a PR description).
     ``lookup_client`` overrides the OSV/registry client (for example an offline fixture client).
+    ``checkpoint(data)`` receives a JSON-ready checkpoint after every step; ``resume=data`` continues a run
+    from one, in a fresh checkout of the same commit.
     """
+    with telemetry.span("kido.run", policy=getattr(resolve_policy(policy), "mode", None), model=model,
+                        resumed=bool(resume)) as active:
+        result = _run_task(workspace, goal, evidence, policy, provider, budget, model, on_event, cancel_event,
+                           history, self_review, lookup_client, tool_calling, checkpoint, resume)
+        telemetry.annotate(active, status=result.status, steps=result.steps,
+                           total_tokens=result.usage.get("total_tokens"), cost_usd=result.usage.get("cost_usd"),
+                           changed_files=len(result.changed_files))
+        return result
+
+
+def _run_task(workspace, goal, evidence, policy, provider, budget, model, on_event, cancel_event, history,
+              self_review, lookup_client, tool_calling, checkpoint, resume):
     workspace = Path(workspace)
     resolved = resolve_policy(policy)
     merged_budget = {**DEFAULT_HEADLESS_BUDGET, **(budget or {})}
@@ -184,10 +241,19 @@ def run_task(workspace, goal, *, evidence=None, policy=None, provider=None, budg
             agent.history = list(history)
         if cancel_event is not None:
             agent.cancel_event = cancel_event
+        if resume:
+            restore_file_state(agent, resume.get("files") or [])
+            if agent.registry.pipeline_proposals is not None:
+                agent.registry.pipeline_proposals.proposals = list(resume.get("proposals") or [])
+        save = None
+        if checkpoint is not None:
+            def save(snapshot):
+                checkpoint({**snapshot, "files": file_state(agent), "proposals": pipeline_proposals(agent)})
         reviewer = SelfReviewer(agent, goal, evidence, collect_changes=collect_changes,
                                 syntax_checks=syntax_checks) if self_review else None
         outcome = agent.run_structured(goal, on_event, evidence=evidence, clear_cancel=False,
-                                       include_brief=not history, review_hook=finish_gate(agent, reviewer))
+                                       include_brief=not history, review_hook=finish_gate(agent, reviewer),
+                                       checkpoint=save, resume=resume)
         result = finalize(agent, outcome)
         if reviewer is not None:
             result.review, result.pr_description = reviewer.review, reviewer.pr_description

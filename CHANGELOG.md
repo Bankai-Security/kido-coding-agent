@@ -27,6 +27,22 @@
   - Files with parse errors, and fragments, still get the line-based recognizer's symbols.
   - The index schema changed. An existing index is rebuilt once, and files are re-analyzed when a grammar
     is installed later.
+- `kido serve` resumes runs after a restart:
+  - Remediation and pipeline runs save a checkpoint after every step: the request (never the fetch token),
+    the conversation, loop state, usage and each changed file's original and current content.
+  - At startup, each run that was in progress becomes `interrupted` and is resumed in a fresh clone of the
+    same commit, from the next step, with the same run ID. Event IDs jump forward so reconnecting clients
+    miss nothing new.
+  - A private repository needs its token again: `POST /v1/runs/{id}/resume` with `repo.token`.
+    `KIDO_AUTO_RESUME=0` leaves every interrupted run waiting for that call.
+  - Interactive sessions are still not resumable.
+  - `run_task` takes `checkpoint=` and `resume=` for callers that keep their own checkpoints.
+- Run cost: `usage.cost_usd` and `usage.cost_source`. The cost comes from the provider's report (OpenRouter's
+  `usage.cost`) or from `price_input`, `price_output`, `price_cache_read` and `price_cache_write` (dollars per
+  million tokens, or `KIDO_PRICE_*`). With neither it is `null`. A cloned repository's `.kido.toml` cannot set
+  prices. `kido serve` logs each finished run's tokens and cost. OpenAI-style cached-token counts are recorded.
+- OpenTelemetry tracing (optional `otel` extra): spans for runs, clones, steps, model calls and tools, with IDs,
+  counts and statuses only. `kido serve` exports over OTLP/HTTP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
 - Recovery when the model gets stuck:
   - `edit_file` failures say what to do next. A missing `old_text` explains how to add code; text
     that differs only in indentation is shown as it really appears, with its line; text found in

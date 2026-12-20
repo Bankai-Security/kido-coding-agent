@@ -117,6 +117,11 @@ def create_app(token, provider_factory=None, **manager_options):
         manager.approve(request.path_params["run_id"], data.get("change_id"), data.get("decision"))
         return JSONResponse({"accepted": True})
 
+    async def resume_run(request):
+        data = await read_json(request)
+        repo = data.get("repo") if isinstance(data.get("repo"), dict) else {}
+        return JSONResponse(manager.resume(request.path_params["run_id"], token=repo.get("token")).summary(), status_code=202)
+
     async def cancel_run(request):
         return JSONResponse(manager.cancel(request.path_params["run_id"]).summary())
 
@@ -140,7 +145,7 @@ def create_app(token, provider_factory=None, **manager_options):
                     yield f"id: {item['id']}\nevent: {item['event']}\ndata: {json.dumps(item['data'])}\n\n"
                 if events:
                     idle = 0.0
-                if run.status in TERMINAL and index >= len(run.events):
+                if run.status in TERMINAL and index >= run.next_event_id:
                     return
                 await asyncio.sleep(0.25)
                 idle += 0.25
@@ -160,6 +165,7 @@ def create_app(token, provider_factory=None, **manager_options):
         Route("/v1/runs/{run_id}/messages", guarded(post_message), methods=["POST"]),
         Route("/v1/runs/{run_id}/approvals", guarded(post_approval), methods=["POST"]),
         Route("/v1/runs/{run_id}/cancel", guarded(cancel_run), methods=["POST"]),
+        Route("/v1/runs/{run_id}/resume", guarded(resume_run), methods=["POST"]),
     ]
     @contextlib.asynccontextmanager
     async def lifespan(app):
@@ -186,6 +192,12 @@ def serve(host="127.0.0.1", port=8765):
         raise SystemExit("kido serve cannot start:\n- " + "\n- ".join(problems))
     print(f"kido serve: provider={config['provider']} model={config['model']} endpoint={config['endpoint']} "
           f"state={os.getenv('KIDO_STATE_DIR') or '(default)'} max_runs={os.getenv('KIDO_MAX_RUNS', '4')}", flush=True)
+    from kido.telemetry import configure_exporter
+    if configure_exporter():
+        print("kido serve: exporting traces over OTLP", flush=True)
     app = create_app(token, max_active=int(os.getenv("KIDO_MAX_RUNS", "4")))
+    recovered = app.state.manager.recover(automatic=os.getenv("KIDO_AUTO_RESUME", "1") != "0")
+    if recovered:
+        print(f"kido serve: resuming {len(recovered)} interrupted run(s)", flush=True)
     app.state.manager.start_sweeper()
     uvicorn.run(app, host=host, port=port, log_level=os.getenv("KIDO_LOG_LEVEL", "info"))

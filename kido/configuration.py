@@ -14,7 +14,8 @@ DEFAULTS={"provider":"ollama","model":"qwen2.5-coder:3b","endpoint":"http://127.
 
 # Environment overrides win over files, so a service can be configured without writing config.
 ENV_OVERRIDES={"KIDO_PROVIDER":"provider","KIDO_MODEL":"model","KIDO_ENDPOINT":"endpoint","KIDO_API_KEY":"api_key",
-             "KIDO_REASONING_EFFORT":"reasoning_effort"}
+             "KIDO_REASONING_EFFORT":"reasoning_effort","KIDO_PRICE_INPUT":"price_input","KIDO_PRICE_OUTPUT":"price_output",
+             "KIDO_PRICE_CACHE_READ":"price_cache_read","KIDO_PRICE_CACHE_WRITE":"price_cache_write"}
 # Hosted providers get their public endpoint when none was configured, instead of the local Ollama default.
 PROVIDER_ENDPOINTS={"openrouter":"https://openrouter.ai/api/v1","openai":"https://api.openai.com/v1"}
 # Claude: the SDK knows its endpoint, and finds a key in ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN or an
@@ -33,8 +34,9 @@ def load_config(workspace=None, trust_workspace=True):
             if path==project_path and not trust_workspace:
                 # An untrusted clone must not redirect Kido (and its API key) to another endpoint,
                 # nor raise reasoning effort, which multiplies what each request costs, nor make a
-                # rate-limited service run wait for hours.
-                for key in ("endpoint","api_key","provider","model","reasoning_effort","max_retries","max_retry_wait"):
+                # rate-limited service run wait for hours, nor change what runs are reported to cost.
+                for key in ("endpoint","api_key","provider","model","reasoning_effort","max_retries","max_retry_wait",
+                            "price_input","price_output","price_cache_read","price_cache_write"):
                     loaded.pop(key,None)
             config.update(loaded)
     for variable,key in ENV_OVERRIDES.items():
