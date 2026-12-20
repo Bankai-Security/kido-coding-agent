@@ -2,7 +2,10 @@
 
 Hard formats have a real parser and an edit that breaks them is refused.
 Soft formats get a comment- and string-aware bracket balance check whose
-findings are returned as warnings for the model to fix.
+findings are returned as warnings for the model to fix. Where a tree-sitter
+grammar is installed (Java, C#, Go, Rust, JS/TS, C/C++, Ruby, PHP, Scala), its
+parse errors replace the bracket check. They stay warnings: a grammar can lag
+behind new language syntax, and a valid edit must not be refused for that.
 """
 
 import ast
@@ -192,7 +195,13 @@ def check_syntax(path, text):
     if kind is None or text is None:
         return {"ok": True, "kind": kind, "errors": [], "hard": False}
     checker, hard = CHECKS[kind]
-    errors = _balance(text, path) if kind == "c_like" else checker(text)
+    if kind == "c_like":
+        from kido.tools.treesitter import parse_errors
+        errors = parse_errors(path, text)
+        if errors is None:
+            errors = _balance(text, path)
+    else:
+        errors = checker(text)
     return {"ok": not errors, "kind": kind, "errors": errors, "hard": hard}
 
 
