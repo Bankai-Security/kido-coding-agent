@@ -24,6 +24,9 @@ NAME = "patcheval"
 EVAL_TIMEOUT = 600
 
 GOAL = ("Fix the security vulnerability in this repository that the evidence describes (a CVE advisory). "
+        "Identify the affected operation and input conditions stated in the advisory. Use the repository "
+        "to resolve missing details. Before finishing, explain how the edit addresses those claims. "
+        "Use a CVE identifier in your summary only if the task supplies it. "
         "Change the vulnerable code so the issue can no longer be exploited, and keep the project's existing "
         "behaviour otherwise. You may add tests; never weaken, skip or delete existing ones.")
 

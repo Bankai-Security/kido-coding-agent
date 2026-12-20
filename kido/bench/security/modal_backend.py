@@ -184,11 +184,18 @@ class ModalBackend:
             sandbox.terminate()
         return {"code": code, "stdout": stdout, "stderr": stderr, "seconds": time.monotonic() - started}
 
-    def _project_check(self, source, patch, check, costs):
+    def _project_check(self, source, patch, check, costs, deadline=None):
         from kido.bench.security.runner import sandbox_cost
 
         started = time.monotonic()
-        sandbox = self._sandbox(self.image(check.image), 2, 4096, 600,
+        # Allow both 300s stages, archive transfer, report inspection and teardown.
+        def available(limit):
+            return limit if deadline is None else min(limit, int(deadline - time.monotonic()))
+
+        lifetime = available(720)
+        if lifetime < 5:
+            return {"status": "unavailable", "diagnostics": "Worker time budget reached", "check": check.label}
+        sandbox = self._sandbox(self.image(check.image), 2, 4096, lifetime, idle_timeout=lifetime,
                                 **self._outbound_domains(check.domains))
         try:
             self._write(sandbox, "/tmp/project.tgz", source)
@@ -210,13 +217,17 @@ class ModalBackend:
                           "if [ \"$rc\" != 0 ]; then grep -m1 -A12 -E "
                           "'(\\.java:|--- FAIL:|^FAIL |^FAILED |AssertionError|^E +)' "
                           "/tmp/check.log | head -c 2200; fi; tail -c 1600 /tmp/check.log; exit $rc")
-                code, stdout, stderr = self._run(sandbox, script, timeout=300)
+                timeout = available(300)
+                if timeout < 1:
+                    return {"status": "unavailable", "diagnostics": "Worker time budget reached", "check": check.label}
+                code, stdout, stderr = self._run(sandbox, script, timeout=timeout)
                 log = (stdout + stderr).strip()
                 if code:
                     infra_error = re.search(r"Could not transfer artifact|network is unreachable|Could not resolve host|"
                                             r"EAI_AGAIN|TLS handshake timeout|Temporary failure in name resolution",
                                             log, re.I)
-                    status = "unavailable" if stage == "setup" or patch is None or infra_error else "failed"
+                    status = ("unavailable" if stage == "setup" or patch is None or infra_error
+                              or code < 0 or code == 124 else "failed")
                     return {"status": status, "diagnostics": log[-4000:], "check": check.label, "phase": stage}
             if check.java_tests:
                 code, output, _ = self._run(sandbox, cwd + " && " + reports +
@@ -230,7 +241,12 @@ class ModalBackend:
                 if code or not set(check.java_tests).issubset(ran):
                     return {"status": "unavailable", "diagnostics": "Missing executed tests in JUnit reports",
                             "check": check.label}
-            if "[no tests to run]" in log or "[no test files]" in log or "No tests found" in log:
+            if check.command.startswith("go test "):
+                code, _, _ = self._run(sandbox, "grep -E '^ok[[:space:]]' /tmp/check.log | "
+                                       "grep -qvF '[no tests to run]'", timeout=10)
+                if code:
+                    return {"status": "unavailable", "diagnostics": "No Go tests ran", "check": check.label}
+            elif "No tests found" in log:
                 return {"status": "unavailable", "diagnostics": "No tests ran", "check": check.label}
             return {"status": "passed", "check": check.label}
         finally:
@@ -245,12 +261,15 @@ class ModalBackend:
         baselines = {}
         java = task["benchmark"] == "vul4j"
 
-        def validate(patch):
+        def validate(patch, deadline=None):
             nonlocal source, project
             if project is None:
                 if not java:
+                    timeout = 900 if deadline is None else min(900, int(deadline - time.monotonic()))
+                    if timeout <= 30:
+                        return {"status": "unavailable", "diagnostics": "No time left to export project tests"}
                     step = self.execute(task["image"], patcheval.project_tests_archive(task), binary=True,
-                                        network=False)
+                                        network=False, timeout=timeout)
                     costs.append(sandbox_cost(step["seconds"], 1, 2048))
                     if step["code"]:
                         return {"status": "unavailable", "diagnostics": "Could not export committed project files"}
@@ -261,15 +280,16 @@ class ModalBackend:
             if not checks:
                 return {"status": "unavailable", "diagnostics": "No matching project check for the edited files"}
             results = []
+            limits = {} if deadline is None else {"deadline": deadline}
             for check in checks:
                 if check not in baselines:
-                    baselines[check] = self._project_check(source, None, check, costs)
+                    baselines[check] = self._project_check(source, None, check, costs, **limits)
                 if baselines[check]["status"] != "passed":
                     if java and not check.java_tests:
                         return {**baselines[check], "phase": "baseline", "status": "unavailable"}
                     results.append({**baselines[check], "phase": "baseline", "status": "unavailable"})
                     continue
-                result = self._project_check(source, patch, check, costs)
+                result = self._project_check(source, patch, check, costs, **limits)
                 results.append(result)
                 if result["status"] == "failed" or (java and not check.java_tests and result["status"] != "passed"):
                     return result
@@ -278,9 +298,11 @@ class ModalBackend:
 
         return validate
 
-    def _worker_with_validation(self, sandbox, validate, commands=None):
+    def _worker_with_validation(self, sandbox, validate, commands=None, timeout=None):
+        timeout = self.agent_timeout - 60 if timeout is None else timeout
+        reply_deadline = time.monotonic() + max(1, timeout - 30)
         process = sandbox.exec("python", "-m", "kido.bench.security.worker", "/work/task.json", "/work/repo",
-                               timeout=self.agent_timeout - 60)
+                               str(max(1, timeout - 30)), timeout=timeout)
         errors = []
         reader = threading.Thread(target=lambda: errors.append(process.stderr.read()))
         reader.start()
@@ -296,15 +318,17 @@ class ModalBackend:
                             check = validate(json.loads(line[len("KIDO_VALIDATE "):]))
                         except Exception as error:
                             check = {"status": "unavailable", "diagnostics": str(error)[:2000]}
-                        process.stdin.write((json.dumps(check) + "\n").encode())
-                        process.stdin.drain()
+                        if time.monotonic() < reply_deadline:
+                            process.stdin.write((json.dumps(check) + "\n").encode())
+                            process.stdin.drain()
                     elif line.startswith("KIDO_EXEC ") and commands is not None:
                         try:
                             outcome = commands(json.loads(line[len("KIDO_EXEC "):]))
                         except Exception as error:
                             outcome = {"error": f"{type(error).__name__}: {error}"[:2000]}
-                        process.stdin.write((json.dumps(outcome) + "\n").encode())
-                        process.stdin.drain()
+                        if time.monotonic() < reply_deadline:
+                            process.stdin.write((json.dumps(outcome) + "\n").encode())
+                            process.stdin.drain()
                     elif line.startswith(RESULT_MARKER):
                         result.append(line)
             code = process.wait()
@@ -348,7 +372,9 @@ class ModalBackend:
         if self.egress_lock:
             # The agent container can reach the model API and nothing else: no advisories, no upstream fix.
             extra.update(self._outbound_domains([MODEL_DOMAIN]))
-        sandbox = self._sandbox(self.kido_image(), self.agent_cpu, self.agent_memory, self.agent_timeout, **extra)
+        sandbox = self._sandbox(self.kido_image(), self.agent_cpu, self.agent_memory, self.agent_timeout,
+                                idle_timeout=self.agent_timeout, **extra)
+        deadline = time.monotonic() + self.agent_timeout
         try:
             self._write(sandbox, "/work/project.tar.gz", tarball)
             # Grading data (hidden tests, reference patch) stays on the host.
@@ -360,9 +386,13 @@ class ModalBackend:
             if code != 0:
                 raise RuntimeError(f"unpacking the project failed: {stderr[-2000:]}")
             if validate or environment:
+                remaining = int(deadline - time.monotonic()) - 30
+                if remaining <= 30:
+                    raise RuntimeError("Project setup exhausted the agent sandbox time budget")
                 code, stdout, stderr = self._worker_with_validation(
-                    sandbox, validate or (lambda patch: {"status": "unavailable"}),
-                    environment.run if environment else None)
+                    sandbox, (lambda patch: validate(patch, deadline=deadline - 75)) if validate else
+                    (lambda patch: {"status": "unavailable"}),
+                    environment.run if environment else None, timeout=remaining)
             else:
                 code, stdout, stderr = self._run(sandbox, "cd /work && python -m kido.bench.security.worker "
                                                           "/work/task.json /work/repo",

@@ -9,11 +9,13 @@ repository holding one commit, the vulnerable baseline, and its patch is the dif
 import base64
 import os
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
 
 from kido.providers.openai_compatible import OpenAICompatibleProvider
+from kido.providers.base import StreamCancelled
 
 OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1"
 DEFAULT_MODEL = "deepseek/deepseek-v4-flash-0731"
@@ -138,10 +140,31 @@ class OpenRouterProvider(OpenAICompatibleProvider):
     prices and quantizations. ``order`` with ``allow_fallbacks=False`` keeps every request on the same host.
     """
 
-    def __init__(self, model, api_key, order=DEFAULT_PROVIDER_ORDER, allow_fallbacks=False, **kwargs):
+    def __init__(self, model, api_key, order=DEFAULT_PROVIDER_ORDER, allow_fallbacks=False, deadline=None, **kwargs):
         super().__init__(OPENROUTER_ENDPOINT, model, api_key=api_key, stream_usage=True, **kwargs)
         self.routing = {"order": list(order), "allow_fallbacks": bool(allow_fallbacks)} if order else None
         self.native_default = True
+        self.deadline = deadline
+
+    def _replaying(self, request):
+        # Only the dedicated Linux worker supplies a deadline. Interrupt even a silent
+        # HTTP connection, while keeping filesystem edits outside the signal scope.
+        if self.deadline is None:
+            return super()._replaying(request)
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise StreamCancelled("Agent wall-clock budget reached")
+
+        def expired(signum, frame):
+            raise StreamCancelled("Agent wall-clock budget reached")
+
+        previous = signal.signal(signal.SIGALRM, expired)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, remaining)
+            return super()._replaying(request)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
 
     def _payload(self, messages, stream, **extra):
         payload = super()._payload(messages, stream, **extra)
@@ -160,12 +183,12 @@ def provider_from_env(settings=None):
     return OpenRouterProvider(settings.get("model") or DEFAULT_MODEL, api_key,
                               order=DEFAULT_PROVIDER_ORDER if order is None else tuple(order),
                               allow_fallbacks=settings.get("allow_fallbacks", False),
-                              timeout=int(settings.get("timeout", 300)),
+                              timeout=int(settings.get("timeout", 300)), deadline=settings.get("_worker_deadline"),
                               reasoning_effort=settings.get("reasoning_effort") or None)
 
 
 def solve(task, workspace, provider=None, settings=None, on_event=None, validate=None, reviewer_provider=None,
-          command_request=None):
+          command_request=None, deadline_event=None):
     """Run Kido on one benchmark task in ``workspace`` and return a JSON-ready record.
 
     ``task`` holds ``id``, ``goal`` and ``evidence``. ``settings`` may hold ``budget``, ``policy``,
@@ -195,7 +218,11 @@ def solve(task, workspace, provider=None, settings=None, on_event=None, validate
                       lookup_client=False,  # no advisory lookups: they could point at the upstream fix
                       on_event=on_event, validate=validate, reviewer_provider=reviewer_provider,
                       command_executor=executor, attempts=settings.get("attempts", 1),
-                      strong_provider=strong_provider)
+                      strong_provider=strong_provider, cancel_event=deadline_event)
+    if (deadline_event is not None and result.status == "cancelled"
+            and (deadline_event.is_set() or time.monotonic() >= (settings.get("_worker_deadline") or float("inf")))):
+        result.status = "budget_exhausted"
+        result.summary = "Agent wall-clock budget reached"
     seconds = round(time.monotonic() - started, 2)
     diff = workspace_diff(workspace)
     unfinished = result.status in UNFINISHED_STATUSES and settings.get("submit_unfinished", True)

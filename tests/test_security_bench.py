@@ -301,6 +301,41 @@ class Vul4JTests(unittest.TestCase):
 
 
 class CompilerTransportTests(unittest.TestCase):
+    def test_expired_worker_budget_prevents_provider_request(self):
+        import time
+        from unittest.mock import Mock
+        from kido.bench.security.common import OpenRouterProvider
+        from kido.providers.base import StreamCancelled
+
+        provider = OpenRouterProvider("fixture", "unused", deadline=time.monotonic() - 1)
+        request = Mock()
+        with self.assertRaises(StreamCancelled):
+            provider._replaying(request)
+        request.assert_not_called()
+
+    def test_worker_returns_record_after_validation_channel_deadline(self):
+        import contextlib
+        import io
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from kido.bench.security import worker
+
+        def solve(task, workspace, **kwargs):
+            check = kwargs["validate"](workspace)
+            self.assertEqual(check["status"], "unavailable")
+            self.assertTrue(kwargs["deadline_event"].is_set())
+            return {"status": "budget_exhausted"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = Path(tmp) / "task.json"
+            payload.write_text('{"task": {}, "validate": true}')
+            output = io.StringIO()
+            with patch.object(worker, "solve", solve), patch.object(worker, "workspace_diff", return_value="diff"), \
+                    patch.object(worker.select, "select", return_value=([], [], [])), contextlib.redirect_stdout(output):
+                self.assertEqual(worker.main([str(payload), tmp, "1"]), 0)
+            self.assertIn(worker.RESULT_MARKER, output.getvalue())
+
     def test_worker_frames_split_across_reads(self):
         import io
         from unittest.mock import Mock

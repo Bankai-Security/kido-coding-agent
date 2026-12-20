@@ -90,6 +90,9 @@ class Project:
         excluded_text = " ".join(excluded).replace("$", ".")
         excluded_names = set(re.findall(r"[\w.]+", excluded_text))
         ranked = []
+        fallback = []
+        manifests = ("pom.xml", "build.gradle", "build.gradle.kts")
+        edited_owners = {self.nearest(path, manifests) for path in changed}
         for path in self.java_sources:
             if not is_test(path):
                 continue
@@ -106,9 +109,11 @@ class Project:
             elif package in caller_types.get(subject, set()) or uses(path, caller_types):
                 priority = 1
             else:
+                if self.nearest(path, manifests) in edited_owners:
+                    fallback.append((2, path, qualified(path)))
                 continue
             ranked.append((priority, path, qualified(path)))
-        return [(p, name) for _, p, name in sorted(ranked)[:4]]
+        return [(p, name) for _, p, name in sorted(ranked or fallback)[:4]]
 
     def java(self, changed, excluded=()):
         manifests = ("pom.xml", "build.gradle", "build.gradle.kts")
@@ -191,6 +196,9 @@ class Project:
                 if any(p.parent == path.parent and p.name.endswith("_test.go") for p in self.files):
                     check = Check(image, str(root), "go test -count=1 " + shlex.quote(package),
                                   f"Go tests {package}", domains)
+                elif any(p.is_relative_to(root / "pkg") and p.name.endswith("_test.go") for p in self.files):
+                    check = Check(image, str(root), "go test -count=1 " + shlex.quote(package) + " ./pkg/...",
+                                  f"Go tests {package} and ./pkg/...", domains)
                 else:
                     # No tests to run here, but the compiler still catches the type and import errors
                     # that PatchEval grades as compilation failures.
@@ -200,12 +208,10 @@ class Project:
                 root = self.nearest(path, ("pyproject.toml", "setup.py", "setup.cfg", "Pipfile", "requirements.txt")) or Path(".")
                 names = {f"test_{path.stem}.py", f"{path.stem}_test.py"}
                 targets = self.test_targets(path, root, names)
-                if not targets:
-                    continue
                 image = "python:" + project_runtime(self.metadata, root, "python", {})
                 runner, setup = self.python_commands(root)
-                check = Check(image, str(root), runner + " -q -x " + shlex.join(targets),
-                              "pytest " + targets[0], ("pypi.org", "files.pythonhosted.org"), setup)
+                check = Check(image, str(root), shlex.join([*runner.split(), "-q", "-x", *targets]),
+                              "pytest " + targets[0] if targets else "pytest", ("pypi.org", "files.pythonhosted.org"), setup)
             elif language.lower() in {"javascript", "typescript"} and path.suffix in JS_EXTENSIONS:
                 root = self.nearest(path, ("package.json",))
                 if root is None:
@@ -214,15 +220,17 @@ class Project:
                 targets = self.test_targets(path, root, names)
                 if not targets:
                     targets = self.related(path, root, {path.stem + ext for ext in JS_EXTENSIONS}, tests_only=True)
-                if not targets:
-                    continue
                 manifest = json.loads(self.metadata[root / "package.json"])
                 owner = self.nearest(path, ("pnpm-lock.yaml", "yarn.lock", "package-lock.json", "npm-shrinkwrap.json")) or root
                 workspace = json.loads(self.metadata.get(owner / "package.json", "{}"))
                 deps = {**workspace.get("dependencies", {}), **workspace.get("devDependencies", {}),
                         **manifest.get("dependencies", {}), **manifest.get("devDependencies", {})}
                 scripts = manifest.get("scripts", {}).get("test") or workspace.get("scripts", {}).get("test", "")
-                if "jest" in deps:
+                if not targets and manifest.get("scripts", {}).get("test"):
+                    runner = "npm test"
+                elif not targets:
+                    continue
+                elif "jest" in deps:
                     runner = "./node_modules/.bin/jest --runInBand --runTestsByPath"
                 elif "vitest" in deps:
                     runner = "./node_modules/.bin/vitest run"
@@ -230,13 +238,16 @@ class Project:
                     runner = "./node_modules/.bin/mocha"
                 elif "node --test" in scripts:
                     runner = "node --test"
+                elif manifest.get("scripts", {}).get("test"):
+                    runner, targets = "npm test", []
                 else:
                     continue
                 image = "node:" + project_runtime(self.metadata, root, "node", {**workspace, **manifest})
                 execute, setup = self.node_commands(root, manifest)
                 if runner.startswith("./node_modules/.bin/"):
                     runner = runner.replace("./node_modules/.bin/", execute, 1)
-                check = Check(image, str(root), runner + " " + shlex.join(targets), "JS tests " + targets[0],
+                check = Check(image, str(root), (runner + " " + shlex.join(targets)).rstrip(),
+                              "JS tests " + targets[0] if targets else runner,
                               ("registry.npmjs.org", "registry.yarnpkg.com"), setup)
             else:
                 continue

@@ -77,6 +77,15 @@ class ProjectCheckTests(unittest.TestCase):
         self.assertEqual([(call.args[1], call.args[2].java_tests) for call in backend._project_check.call_args_list],
                          [(None, ()), (candidate, ()), (None, ("ATest",)), (candidate, ("ATest",))])
 
+    def test_java_fallback_uses_ordinary_tests_from_the_changed_module(self):
+        project = Project(archive({"core/pom.xml": "<project/>", "util/pom.xml": "<project/>",
+                                   "core/src/main/java/A.java": "class A {}",
+                                   "core/src/test/java/SmokeTest.java": "class SmokeTest {}",
+                                   "core/src/test/java/ExcludedTest.java": "class ExcludedTest {}",
+                                   "util/src/test/java/UtilTest.java": "class UtilTest {}"}))
+        _, tests = project.java([Path("core/src/main/java/A.java")], ["ExcludedTest#case"])
+        self.assertEqual(tests.java_tests, ("SmokeTest",))
+
     def test_java_success_requires_fresh_non_skipped_junit_results(self):
         project = Project(archive({"pom.xml": "<project/>", "src/main/java/A.java": "class A {}",
                                    "src/test/java/ATest.java": "class ATest {}"}))
@@ -119,6 +128,16 @@ class ProjectCheckTests(unittest.TestCase):
         self.assertIn("./tests/test_lifecycle.py", check.command)
         self.assertNotIn("unrelated", check.command)
         self.assertIn("uv sync --frozen", check.setup)
+
+    def test_project_fallbacks_without_a_matching_test_file(self):
+        project = Project(archive({"go.mod": "module example\ngo 1.21", "pkg/math/math_test.go": "",
+                                   "tests/test_lifecycle.py": "", "package.json": '{"scripts":{"test":"node --test"}}'}))
+        for language, path, command in [
+                ("Go", "cmd/main.go", "go test -count=1 ./cmd ./pkg/..."),
+                ("Python", "src/calculate.py", "python -m pytest -q -x"),
+                ("JavaScript", "src/calculate.js", "npm test")]:
+            plan, = project.focused([Path(path)], language)
+            self.assertEqual(plan.command, command)
 
     def test_js_import_engine_and_workspace_manager(self):
         project = Project(archive({"pnpm-lock.yaml": "", "package.json": '{"packageManager":"pnpm@9.1.0",'

@@ -275,6 +275,8 @@ class KidoAgent:
                           "protocol_errors": state["protocol_errors"], "repeats": state["repeats"],
                           "cut_off": state["cut_off"], "progress": dict(state.get("progress") or new_progress())},
                 "usage": dict(self.usage),
+                "strong_steps": self.strong_steps,
+                "escalation_reason": getattr(self, "_escalation_reason", ""),
                 "counters": {"model_calls": self.model_calls, "cut_off_replies": self.cut_off_replies,
                              "retries": self.retries}}
 
@@ -282,6 +284,8 @@ class KidoAgent:
         if snapshot.get("version") != 1:
             raise ValueError("Unsupported checkpoint version")
         saved = snapshot["state"]
+        self.strong_steps = int(snapshot.get("strong_steps", 0))
+        self._escalation_reason = snapshot.get("escalation_reason", "")
         state = {"executed": set(saved["executed"]), "results": {},
                  "index": {int(k): tuple(v) for k, v in saved["index"].items()},
                  "protocol_errors": saved["protocol_errors"], "repeats": saved["repeats"], "cut_off": saved["cut_off"],
@@ -356,7 +360,18 @@ class KidoAgent:
             finally:
                 self.provider = base_provider
 
-            if state["repeats"] >= MAX_CONSECUTIVE_REPEATS:
+            repeated = state["repeats"] >= MAX_CONSECUTIVE_REPEATS
+            if repeated or final is _GAVE_UP or final is _CUT_OFF:
+                progress = state["progress"]
+                if (step < max_steps and not progress.get("stall_handoff")
+                        and self.escalate("the model stalled after repeated recovery prompts")):
+                    progress["stall_handoff"] = True
+                    state.update(repeats=0, protocol_errors=0, cut_off=0)
+                    messages.append({"role": "user", "content": "The previous steps stalled. Use the recorded "
+                                     "observations to choose a new, small action or finish the task."})
+                    save(step)
+                    continue
+            if repeated:
                 return outcome("gave_up", "Stopped: the model kept repeating tool calls it had already made "
                                           f"({state['repeats']} in a row) instead of making progress.", step)
             if final is _GAVE_UP:
