@@ -284,7 +284,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(settings_from(args)["budget"], {"max_steps": 7})
         with self.assertRaises(SystemExit) as stopped:
             cli(["vul4j", "--out", "o", "--commands", "--dataset", "x.csv"])
-        self.assertIn("PatchEval only", str(stopped.exception))
+        self.assertIn("PatchEval and SWE-bench only", str(stopped.exception))
 
     def test_dry_run_reports_the_command_budget(self):
         with tempfile.TemporaryDirectory() as temp:

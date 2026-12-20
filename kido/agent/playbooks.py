@@ -1,0 +1,105 @@
+"""Short repair playbooks for common vulnerability classes.
+
+A playbook is picked when the task names its CWE or describes the class in words, and is added to the task
+prompt. Each one says how to reproduce the problem, where fixes usually belong, and which fixes look right
+but do not hold. They are guidance from Kido, not from the evidence, and at most two are added to a prompt.
+"""
+
+import re
+
+MAX_PLAYBOOKS = 2
+
+PLAYBOOKS = [
+    ("Path traversal", {22, 23, 35, 59, 73}, r"path traversal|directory traversal|zip ?slip|\.\./|arbitrary file (read|write)",
+     """- Reproduce with a name containing ../, an absolute path, an encoded form (%2e%2e%2f, ..%5c) and, on
+  Windows paths, a backslash. Archives: an entry named ../x or /x, and a symlink entry pointing outside.
+- Fix where the path is joined: resolve the final path (realpath, Path.resolve, filepath.Clean + Rel,
+  path.resolve) and check it is still inside the base directory, comparing whole path segments.
+- Fails: stripping "../" once (....// survives), checking the input before decoding, a startswith check on
+  strings (/base-other passes /base), and fixing one of several handlers that read files."""),
+    ("Command injection", {77, 78, 88}, r"command injection|os command|shell injection|argument injection",
+     """- Reproduce with ; | & $( ) ` and a newline in the input, and with an argument starting with - (option
+  injection, e.g. --upload-pack=).
+- Fix by not using a shell: pass an argument list (execFile/spawn without shell, subprocess with a list,
+  exec.Command with separate args) and put -- before user arguments where the tool supports it.
+- Fails: escaping or blocklisting characters, quoting by hand, and leaving shell=True with a "sanitized" value."""),
+    ("Prototype pollution", {1321}, r"prototype pollution|__proto__",
+     """- Reproduce with keys __proto__, constructor and prototype (also nested: a.__proto__.x, constructor.prototype.x),
+  then check ({}).polluted.
+- Fix in every merge, set-by-path and clone helper: skip those keys, or build with Object.create(null) /
+  Map, and check own properties with Object.prototype.hasOwnProperty.call.
+- Fails: blocking only __proto__ (constructor.prototype still works), and fixing one of several helpers."""),
+    ("ReDoS", {1333, 185}, r"redos|regular expression denial|catastrophic backtracking|inefficient regular expression",
+     """- Reproduce by timing the regex on a long input built to make it backtrack (e.g. "a" * 30000 + "!")
+  and compare with a short one.
+- Fix the pattern: remove nested or overlapping quantifiers ((a+)+, (a|a)*, \\s*\\s*), anchor it, or replace it
+  with plain string handling. Bounding input length is a fallback, not the fix.
+- Fails: a timeout around the match, and rewrites with the same ambiguity in another form."""),
+    ("Server-side request forgery", {918}, r"\bssrf\b|server-side request forgery",
+     """- Reproduce with internal targets: 127.0.0.1, localhost, [::1], 169.254.169.254, 0.0.0.0, decimal or
+  octal IPs (2130706433), and a redirect from an allowed host to an internal one.
+- Fix by resolving the host and checking the resolved address (not the string) against private and
+  link-local ranges, at connect time; recheck on every redirect or disable redirects.
+- Fails: string blocklists, checking before DNS resolution only (rebinding), and ignoring redirects."""),
+    ("Cross-site scripting", {79, 80, 83, 87}, r"cross[- ]site scripting|\bxss\b",
+     """- Reproduce with <script>, an event handler (<img src=x onerror=...>), a javascript: URL, and a quote that
+  breaks out of an attribute.
+- Fix at output, for the context: HTML escaping in text, attribute escaping with quotes, URL scheme
+  allowlists for href/src, and a vetted sanitizer for rich HTML.
+- Fails: removing "<script" only, escaping for the wrong context, and sanitizing on input then
+  concatenating into HTML elsewhere."""),
+    ("SQL and query injection", {89, 90, 943, 564}, r"sql injection|nosql injection|ldap injection|query injection",
+     """- Reproduce with a quote, a comment (-- or #), a UNION and, for NoSQL, an object such as {"$ne": null}.
+- Fix with parameterized queries or the driver's placeholders; allowlist identifiers (columns, order
+  direction) that cannot be parameters; reject non-scalar values where scalars are expected.
+- Fails: escaping quotes by hand, and fixing one query when the same builder is used elsewhere."""),
+    ("Unsafe deserialization", {502}, r"deserializ|unsafe (yaml|pickle)|gadget chain",
+     """- Reproduce with a payload that instantiates a type (pickle __reduce__, YAML !!python/object, Java
+  gadget, JSON type hints such as @type or $type).
+- Fix by using a safe loader (yaml.safe_load, JSON without type hints) or an explicit allowlist of types.
+- Fails: blocklisting a few gadget classes, and validating after the object has been built."""),
+    ("XML external entities", {611, 776, 827}, r"\bxxe\b|xml external entit|billion laughs|entity expansion",
+     """- Reproduce with a DOCTYPE declaring an external entity (file:///etc/passwd) and with nested entity
+  expansion.
+- Fix in the parser setup: disable DTDs and external entities (defusedxml in Python, the secure-processing
+  features in Java, noent off in libxml).
+- Fails: filtering the document text, and configuring one of several parser factories."""),
+    ("Open redirect", {601}, r"open redirect|unvalidated redirect",
+     """- Reproduce with //evil.example, https:evil.example, /\\evil.example, an encoded scheme and a userinfo trick
+  (https://trusted@evil.example).
+- Fix by allowing only relative paths that start with a single / not followed by / or \\, or by checking the
+  parsed host against an allowlist.
+- Fails: startswith("/") alone, and checking the raw string instead of the parsed URL."""),
+    ("Missing authorization", {284, 285, 639, 862, 863, 287, 306}, r"authori[sz]ation bypass|missing authori|"
+     r"access control|insecure direct object|\bidor\b|authentication bypass",
+     """- Reproduce by calling the endpoint as another user, without credentials, and with another user's id.
+- Fix in the handler or the shared guard every route goes through, checking ownership of the object, not
+  just that a user is logged in.
+- Fails: hiding the link in the UI, checking only on one of several routes to the same action."""),
+    ("Memory safety", {119, 120, 121, 122, 125, 787, 190, 191, 416, 415, 476}, r"buffer overflow|out[- ]of[- ]bounds|"
+     r"use[- ]after[- ]free|double free|integer overflow|null pointer dereference",
+     """- Reproduce with lengths at and just past each boundary, zero, negative and maximum values, and the
+  shortest malformed input.
+- Fix where the length is computed or trusted: check sizes before copying or indexing, with arithmetic
+  that cannot overflow; free once and clear the pointer.
+- Fails: a check after the access, a check on one of several callers, and a check that itself overflows."""),
+]
+
+_COMPILED = [(title, cwes, re.compile(pattern, re.I), text) for title, cwes, pattern, text in PLAYBOOKS]
+
+
+def select(goal, evidence=""):
+    """The playbooks that match the task: CWE numbers first, then words. At most ``MAX_PLAYBOOKS``."""
+    text = f"{goal or ''}\n{str(evidence or '')[:20000]}"
+    cwes = {int(n) for n in re.findall(r"CWE-(\d{1,4})", text, re.I)}
+    chosen = [p for p in _COMPILED if p[1] & cwes]
+    chosen += [p for p in _COMPILED if p not in chosen and p[2].search(text)]
+    return [(title, body) for title, _, _, body in chosen[:MAX_PLAYBOOKS]]
+
+
+def render(goal, evidence=""):
+    selected = select(goal, evidence)
+    if not selected:
+        return ""
+    return "\n\n".join(f"Repair playbook ({title}; Kido's guidance, not part of the evidence):\n{body}"
+                       for title, body in selected)

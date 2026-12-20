@@ -150,6 +150,10 @@ def solve(task, workspace, provider=None, settings=None, on_event=None, validate
     if settings.get("self_review", True) and settings.get("reviewer_model") and reviewer_provider is None:
         reviewer_provider = provider_from_env({**settings, "model": settings["reviewer_model"],
                                                "provider_order": settings.get("reviewer_provider_order", [])})
+    strong_provider = None
+    if settings.get("strong_model"):
+        strong_provider = provider_from_env({**settings, "model": settings["strong_model"],
+                                             "provider_order": settings.get("strong_provider_order", [])})
     executor = command_executor(workspace, command_request) if command_request else None
     started = time.monotonic()
     result = run_task(workspace, task["goal"], evidence=task.get("evidence"),
@@ -158,7 +162,8 @@ def solve(task, workspace, provider=None, settings=None, on_event=None, validate
                       self_review=settings.get("self_review", True),
                       lookup_client=False,  # no advisory lookups: they could point at the upstream fix
                       on_event=on_event, validate=validate, reviewer_provider=reviewer_provider,
-                      command_executor=executor, attempts=settings.get("attempts", 1))
+                      command_executor=executor, attempts=settings.get("attempts", 1),
+                      strong_provider=strong_provider)
     seconds = round(time.monotonic() - started, 2)
     diff = workspace_diff(workspace)
     unfinished = result.status in UNFINISHED_STATUSES and settings.get("submit_unfinished", True)
@@ -172,7 +177,7 @@ def solve(task, workspace, provider=None, settings=None, on_event=None, validate
             "escalation": ({"path": result.escalation.get("path"), "reason": result.escalation.get("reason")}
                            if result.escalation else None),
             "changed_paths": [c["path"] for c in result.changed_files],
-            "regression_test": result.regression_test,
+            "regression_test": result.regression_test, "test_comparison": result.test_comparison,
             "attempts": result.attempts, "chosen_attempt": result.chosen_attempt, "variants": result.variants,
             "diff": diff, "patch": diff if submitted else "",
             "submitted_unfinished": bool(submitted and result.status in UNFINISHED_STATUSES)}

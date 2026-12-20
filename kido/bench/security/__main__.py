@@ -1,9 +1,10 @@
-"""``python -m kido.bench.security``: Kido on PatchEval-Verified and Vul4J, graded on Modal.
+"""``python -m kido.bench.security``: Kido on PatchEval-Verified, Vul4J and SWE-bench, graded on Modal.
 
     python -m kido.bench.security patcheval --dataset patcheval_verified.json --sample 8 --out runs/pilot --dry-run
     python -m kido.bench.security patcheval --dataset patcheval_verified.json --ids CVE-2021-23376 \\
         --control empty --out runs/grader-check
     python -m kido.bench.security vul4j --sample 2 --out runs/pilot-vul4j --max-cost 1
+    python -m kido.bench.security swebench --sample 10 --commands --out runs/pilot-swe --dry-run
     python -m kido.bench.security report runs/pilot
 """
 
@@ -12,7 +13,7 @@ import json
 import sys
 from pathlib import Path
 
-from kido.bench.security import common, patcheval, vul4j
+from kido.bench.security import common, patcheval, swe, vul4j
 from kido.bench.security.runner import BENCHES, format_summary, report, run
 
 
@@ -20,13 +21,16 @@ def _add_run_arguments(parser):
     parser.add_argument("--out", required=True, help="Run directory (results.jsonl, summary.json, submission)")
     pick = parser.add_argument_group("task selection")
     pick.add_argument("--ids", nargs="+", help="Run only these task IDs")
-    pick.add_argument("--sample", type=int, help="Random sample of this size (PatchEval: stratified by language)")
+    pick.add_argument("--sample", type=int, help="Random sample of this size (PatchEval: stratified by language; SWE-bench: by repository)")
     pick.add_argument("--seed", type=int, default=0, help="Seed for --sample (default 0)")
     pick.add_argument("--limit", type=int, help="Only the first N tasks")
     model = parser.add_argument_group("model")
     model.add_argument("--model", default=common.DEFAULT_MODEL, help=f"OpenRouter model (default {common.DEFAULT_MODEL})")
     model.add_argument("--reviewer-model", help="Optional separate OpenRouter model for patch review")
     model.add_argument("--reviewer-provider-order", default="", help="Optional provider order for the reviewer")
+    model.add_argument("--strong-model", help="Optional stronger OpenRouter model that takes over for a few steps "
+                                              "when Kido is stuck (fixes keep failing, or the project check fails)")
+    model.add_argument("--strong-provider-order", default="", help="Optional provider order for the strong model")
     model.add_argument("--provider-order", default=",".join(common.DEFAULT_PROVIDER_ORDER),
                        help="OpenRouter providers to use, in order (default deepinfra). Empty: let OpenRouter route")
     model.add_argument("--allow-fallbacks", action="store_true",
@@ -40,7 +44,7 @@ def _add_run_arguments(parser):
                             f"{common.COMMAND_BUDGET['max_steps']} with --commands)")
     model.add_argument("--commands", action="store_true",
                        help="Give Kido run_command: shell commands in a network-less copy of the task's container, "
-                            "with the grading files and Git history removed (PatchEval only)")
+                            "with the grading files and Git history removed (PatchEval and SWE-bench)")
     model.add_argument("--attempts", type=int, default=1,
                        help="Up to this many independent fixes per task, keeping the best by Kido's own checks "
                             "(never the grader). Stops early when one passes them all. Multiplies cost (default 1)")
@@ -64,7 +68,7 @@ def _add_run_arguments(parser):
     infra.add_argument("--secret", default="kido-openrouter", help="Modal secret holding KIDO_API_KEY")
     parser.add_argument("--control", choices=("empty", "gold"),
                         help="Check the grader without a model: an empty patch must fail; the reference fix "
-                             "(Vul4J only) must pass")
+                             "(Vul4J and SWE-bench) must pass")
     parser.add_argument("--retry-errors", action="store_true", help="Re-run tasks whose earlier attempt errored")
     parser.add_argument("--dry-run", action="store_true", help="Show the tasks and limits; start nothing")
 
@@ -80,6 +84,12 @@ def build_parser():
     vj.add_argument("--dataset", help="vul4j_dataset.csv (default: read from the Vul4J image)")
     vj.add_argument("--image", default=vul4j.DEFAULT_IMAGE, help="Vul4J image (default %(default)s)")
     _add_run_arguments(vj)
+    sw = commands.add_parser("swebench", help="SWE-bench (Verified by default: 500 Python issues); needs "
+                                               "pip install 'swebench>=5'")
+    sw.add_argument("--dataset", default=swe.DEFAULT_DATASET,
+                    help="Hugging Face dataset or a local .json/.jsonl/.parquet export (default %(default)s)")
+    sw.add_argument("--split", default="test", help="Dataset split (default %(default)s)")
+    _add_run_arguments(sw)
     rp = commands.add_parser("report", help="Score a run directory again")
     rp.add_argument("out")
     return parser
@@ -87,7 +97,8 @@ def build_parser():
 
 def settings_from(args):
     order = [p.strip() for p in args.provider_order.split(",") if p.strip()]
-    return {"reviewer_model": args.reviewer_model,
+    return {"reviewer_model": args.reviewer_model, "strong_model": args.strong_model,
+            "strong_provider_order": [p.strip() for p in args.strong_provider_order.split(",") if p.strip()],
             "reviewer_provider_order": [p.strip() for p in args.reviewer_provider_order.split(",") if p.strip()],
             "model": args.model, "provider_order": order, "allow_fallbacks": args.allow_fallbacks,
             "reasoning_effort": args.reasoning_effort, "self_review": not args.no_review,
@@ -112,6 +123,9 @@ def load_tasks(args, backend_factory):
     if args.command == "patcheval":
         samples = patcheval.select(patcheval.load_dataset(args.dataset), args.ids, args.sample, args.seed, args.limit)
         return [patcheval.task(s) for s in samples]
+    if args.command == "swebench":
+        samples = swe.select(swe.load_dataset(args.dataset, args.split), args.ids, args.sample, args.seed, args.limit)
+        return [swe.task(s) for s in samples]
     if args.dataset:
         text = Path(args.dataset).read_text(encoding="utf-8")
     else:
@@ -151,9 +165,9 @@ def main(argv=None):
             backend.append(make_backend(args))
         return backend[0]
 
-    if args.commands and args.command != "patcheval":
-        raise SystemExit("--commands supports PatchEval only: a Vul4J container needs the network to fetch the "
-                         "project's dependencies, and with it a command could fetch the fixed release")
+    if args.commands and args.command == "vul4j":
+        raise SystemExit("--commands supports PatchEval and SWE-bench only: a Vul4J container needs the network to "
+                         "fetch the project's dependencies, and with it a command could fetch the fixed release")
     tasks = load_tasks(args, backend_factory)
     settings = settings_from(args)
     max_cost = args.max_cost or None
@@ -169,6 +183,9 @@ def main(argv=None):
                   f"{'' if args.local_agent or args.no_egress_lock else ' (network: openrouter.ai only)'}")
             if args.commands:
                 print("commands: run_command in a network-less copy of each task's container")
+            if args.strong_model:
+                print(f"strong model {args.strong_model}: takes over for a few steps when Kido is stuck; its "
+                      "calls count toward the same token cap")
             if args.attempts > 1:
                 print(f"attempts: up to {args.attempts} per task, each with the budget above; cost can grow "
                       f"up to {args.attempts}x")

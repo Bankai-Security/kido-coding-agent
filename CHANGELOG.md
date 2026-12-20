@@ -15,6 +15,15 @@
 - Localization: stack frames resolved to repository files, and failing tests mapped to the code they
   exercise, lead the repository brief. The import-following from the benchmark's test discovery now lives
   in `kido.agent.localize`.
+- `navigate`: definition, references and type information from jedi, gopls and the TypeScript language
+  service, for whichever are installed (`navigation` extra; the benchmark image has all three).
+- `compare_tests`: runs tests on the original code and on Kido's change and reports only new failures;
+  runs with commands are asked once to use it (`RunResult.test_comparison`).
+- Repair playbooks for twelve vulnerability classes, chosen by CWE or wording and added to the prompt.
+- `run_task(strong_model=...)` / `--strong-model`: a stronger model takes over for six steps when fixes keep
+  failing or the project check fails.
+- SWE-bench adapter (`python -m kido.bench.security swebench`, `swebench` extra), graded with the official
+  harness's report; Kido's test files are not submitted, and grading data never reaches the agent.
 - Variant analysis: `find_variants` finds copies of the code a fix replaced and other calls to what it
   changed; runs are shown these leads once before finishing (`RunResult.variants`).
 - Attempts are chosen with each other's verified regression tests (`pooled_tests`) when commands are

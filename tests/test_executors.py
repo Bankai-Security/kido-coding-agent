@@ -170,7 +170,9 @@ class RegressionTestTests(unittest.TestCase):
             tool("edit_file", path="app.py", old_text="return value.strip()", new_text="return (value or '').strip()"),
             tool("create_file", path="tests/test_app.py", content=TEST),
             tool("verify_regression_test", command="pytest tests/test_app.py"),
-            final("Fixed parse and added a regression test")], fake_pytest(self.root))
+            final("Fixed parse and added a regression test"),
+            # Asked once to compare the existing tests too.
+            final("Fixed parse; the project has no other tests for app.py")], fake_pytest(self.root))
         self.assertEqual(result.status, "completed")
         self.assertEqual(result.regression_test["verified"], True)
         self.assertEqual((result.regression_test["exit_without_fix"], result.regression_test["exit_with_fix"]), (1, 0))

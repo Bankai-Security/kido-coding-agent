@@ -18,13 +18,19 @@ import tarfile
 import time
 from pathlib import PurePosixPath
 
-from kido.bench.security import patcheval
+from kido.bench.security import patcheval, swe
 from kido.tools.commands import command_script, truncate  # noqa: F401  (re-exported for tests)
 
 # Long enough for the model to think through several steps without running anything. If the container
 # still stops, the next command starts a new one and Kido is told what was lost.
 IDLE_TIMEOUT = 900
 SETUP_TIMEOUT = 300
+# Bash that readies a task container for commands and prints the work directory, and what every command
+# runs after (SWE-bench images keep the project's Python in a conda environment).
+SETUP = {patcheval.NAME: (patcheval.environment_script, ""),
+         swe.NAME: (swe.environment_script,
+                    "source /opt/miniconda3/etc/profile.d/conda.sh >/dev/null 2>&1 && conda activate testbed "
+                    ">/dev/null 2>&1; ")}
 RESTART_NOTE = ("The command environment was restarted: your file edits were copied in again, but anything "
                 "earlier commands created (for example files under /tmp) is gone.")
 
@@ -52,11 +58,12 @@ def sync_archive(files):
 
 
 class TaskEnvironment:
-    """One PatchEval task's command container. ``run(request)`` is the host side of ``KIDO_EXEC``."""
+    """One task's command container (PatchEval, SWE-bench). ``run(request)`` is the host side of ``KIDO_EXEC``."""
 
     def __init__(self, backend, task, costs, cpu=1.0, memory=2048, lifetime=3600):
-        if task.get("benchmark") != patcheval.NAME:
-            raise ValueError("run_command environments exist for PatchEval tasks only")
+        if task.get("benchmark") not in SETUP:
+            raise ValueError(f"run_command environments exist for {', '.join(sorted(SETUP))} tasks only")
+        self.setup, self.prefix = SETUP[task["benchmark"]]
         self.backend, self.task, self.costs = backend, task, costs
         self.cpu, self.memory, self.lifetime = cpu, memory, lifetime
         self.sandbox = None
@@ -71,7 +78,7 @@ class TaskEnvironment:
                                              self.lifetime, network=False, idle_timeout=IDLE_TIMEOUT)
         self.started = time.monotonic()
         self.synced = {}
-        code, stdout, stderr = self.backend._run(self.sandbox, patcheval.environment_script(self.task),
+        code, stdout, stderr = self.backend._run(self.sandbox, self.setup(self.task),
                                                  timeout=SETUP_TIMEOUT)
         lines = (stdout or "").strip().splitlines()
         if code != 0 or not lines:
@@ -117,7 +124,7 @@ class TaskEnvironment:
                     self._start()
                 self._sync(files)
                 started = time.monotonic()
-                code, stdout, stderr = self.backend._run(self.sandbox, command_script(self.workdir, command, timeout),
+                code, stdout, stderr = self.backend._run(self.sandbox, command_script(self.workdir, self.prefix + command, timeout),
                                                          timeout=timeout + 30)
                 break
             except Exception as error:
