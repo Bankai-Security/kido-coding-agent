@@ -15,6 +15,9 @@
 - Localization: stack frames resolved to repository files, and failing tests mapped to the code they
   exercise, lead the repository brief. The import-following from the benchmark's test discovery now lives
   in `kido.agent.localize`.
+- Benchmarks: `--max-modal-cost` caps estimated Modal spend; `--control gold` works for PatchEval (the
+  fix commit, or the dataset's fixed functions); `vul4j --build-from` builds the grading image on Modal from
+  the Vul4J Dockerfile; removing `.git` tolerates Git's background maintenance.
 - `navigate`: definition, references and type information from jedi, gopls and the TypeScript language
   service, for whichever are installed (`navigation` extra; the benchmark image has all three).
 - `compare_tests`: runs tests on the original code and on Kido's change and reports only new failures;

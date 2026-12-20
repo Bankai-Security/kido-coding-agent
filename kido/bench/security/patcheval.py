@@ -73,7 +73,82 @@ def task(sample):
     return {"benchmark": NAME, "id": sample["cve_id"], "goal": GOAL,
             "evidence": str(sample.get("cve_description") or "").strip(),
             "language": sample["programming_language"], "image": sample["image_url"],
-            "repo": sample.get("repo"), "workdir": sample.get("workdir")}
+            "repo": sample.get("repo"), "workdir": sample.get("workdir"),
+            # Only for --control gold, which rebuilds the reference fix; never sent to the agent.
+            "grading": {"vul_func": sample.get("vul_func") or [], "fix_func": sample.get("fix_func") or [],
+                        "patch_url": sample.get("patch_url") or []}}
+
+
+def _pair_key(function_id):
+    """``vul_go_49_1`` and ``fix_go_49_1`` name the two sides of one function."""
+    return re.sub(r"^(vul|fix)_", "", str(function_id or ""))
+
+
+def _first_line(snippet):
+    return next((line.strip() for line in snippet.splitlines() if line.strip()), "")
+
+
+def commit_patch_urls(task):
+    """``.patch`` URLs of the fix commits the dataset names, GitHub commits only."""
+    urls = []
+    for url in (task.get("grading") or {}).get("patch_url") or []:
+        match = re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+/commit/[0-9a-f]{7,40}", str(url).strip())
+        if match:
+            urls.append(match.group(0) + ".patch")
+    return urls
+
+
+def created_source_files(patch):
+    """Paths a commit patch creates, leaving out tests and docs."""
+    created = set()
+    for block in re.split(r"(?m)^(?=diff --git )", patch):
+        match = re.match(r"diff --git a/(\S+) b/(\S+)", block)
+        if match and re.search(r"(?m)^new file mode ", block):
+            path = match.group(2)
+            if not re.search(r"(^|/)(tests?|__tests__|spec|docs?)(/|$)|(^|/)test_|_test\.|\.test\.|\.spec\.|\.md$", path):
+                created.add(path)
+    return created
+
+
+def apply_reference_fix(task, root):
+    """Rewrite the vulnerable functions in ``root`` (the prepared project) as the dataset's fixed versions.
+
+    The fallback when the fix commit cannot be fetched or applied. Each fixed function replaces the
+    vulnerable one it pairs with (same id, and the same first line when an id repeats) over that function's
+    line range. Raises ValueError when the fix adds or deletes a whole function, whose place the dataset does
+    not give exactly, or when a snippet does not match the file, so a wrong reference never grades."""
+    grading = task.get("grading") or {}
+    vulns = list(grading.get("vul_func") or [])
+    fixes = list(grading.get("fix_func") or [])
+    if not fixes:
+        raise ValueError("the dataset gives no fixed functions for this task")
+    pairs = []
+    for vul in vulns:
+        same = [f for f in fixes if _pair_key(f["id"]) == _pair_key(vul["id"]) and f["file_path"] == vul["file_path"]]
+        if len(same) > 1:
+            same = [f for f in same if _first_line(f["snippet"]) == _first_line(vul["snippet"])] or same[:1]
+        if not same:
+            raise ValueError(f"the fix deletes {vul['id']}; its place cannot be rebuilt from the dataset")
+        fixes.remove(same[0])
+        pairs.append((vul, same[0]))
+    if fixes:
+        raise ValueError(f"the fix adds {len(fixes)} function(s) whose place the dataset does not give")
+    by_file = defaultdict(list)
+    for vul, fix in pairs:
+        by_file[vul["file_path"]].append((vul, fix))
+    for path, items in by_file.items():
+        target = Path(root) / path
+        with target.open(encoding="utf-8", newline="") as handle:
+            text = handle.read()
+        newline = "\r\n" if "\r\n" in text else "\n"
+        lines = text.split(newline)
+        for vul, fix in sorted(items, key=lambda item: item[0]["start_line"], reverse=True):
+            start, end = vul["start_line"], vul["end_line"]
+            if "\n".join(lines[start - 1:end]).strip() != vul["snippet"].replace("\r\n", "\n").strip():
+                raise ValueError(f"{path}:{start}-{end} does not hold the dataset's vulnerable function")
+            lines[start - 1:end] = fix["snippet"].replace("\r\n", "\n").split("\n")
+        with target.open("w", encoding="utf-8", newline="") as handle:
+            handle.write(newline.join(lines))
 
 
 def repo_basename(repo_url):

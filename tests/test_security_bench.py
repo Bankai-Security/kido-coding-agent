@@ -190,8 +190,10 @@ class PatchEvalTests(unittest.TestCase):
     def test_task_shows_only_the_advisory(self):
         task = patcheval.task(SAMPLES[0])
         self.assertEqual(task["evidence"], "Bug 0")
-        self.assertNotIn("CWE", json.dumps(task))
-        self.assertNotIn("secret fix", json.dumps(task))
+        agent_view = {key: value for key, value in task.items() if key != "grading"}  # as the backend sends it
+        self.assertNotIn("CWE", json.dumps(agent_view))
+        self.assertNotIn("secret fix", json.dumps(agent_view))
+        self.assertIn("secret fix", json.dumps(task["grading"]))  # kept on the host for --control gold
         self.assertEqual(task["image"], "ghcr.io/x:cve-0")
 
     def test_stratified_sample_is_proportional_and_reproducible(self):
@@ -322,7 +324,7 @@ class FakeBackend:
             record = common.solve(task, workspace, provider=ScriptedProvider(self.scripts[task["id"]]),
                                   settings=settings)
         record["usage"]["cost_usd"] = 0.01
-        record["sandbox_usd"] = 0.001
+        record["sandbox_usd"] = getattr(self, "sandbox_usd", 0.001)
         return record
 
 
@@ -370,6 +372,79 @@ class RunnerTests(unittest.TestCase):
                           concurrency=1, max_cost=0.005, log=lambda *_: None)
         self.assertEqual(summary["finished"], 1)
         self.assertEqual(summary["tasks"], 2)
+
+    def test_modal_cap_holds_back_a_reserve_for_running_tasks(self):
+        from unittest import mock
+        from kido.bench.security import runner
+        tasks = [pe_task("CVE-A"), pe_task("CVE-B"), pe_task("CVE-A2")]
+        scripts = {**self.scripts(), "CVE-A2": self.scripts()["CVE-A"]}
+        with tempfile.TemporaryDirectory() as out:
+            # The default reserve alone is over a tiny cap: nothing starts.
+            summary = run(PatchEvalBench(), tasks, FakeBackend(scripts), out, settings={"self_review": False},
+                          concurrency=1, max_modal_cost=0.1, log=lambda *_: None)
+            self.assertEqual(summary["finished"], 0)
+        backend = FakeBackend(scripts)
+        backend.sandbox_usd = 0.05
+        messages = []
+        with tempfile.TemporaryDirectory() as out, mock.patch.object(runner, "MODAL_RESERVE_USD", 0.0):
+            # After one task costing about $0.05, the reserve is 1.5x that: a second would pass $0.08.
+            summary = run(PatchEvalBench(), tasks, backend, out, settings={"self_review": False}, concurrency=1,
+                          max_modal_cost=0.08, log=messages.append)
+        self.assertEqual(summary["finished"], 1)
+        self.assertIn("2 not started", messages[-1])
+
+    def test_reference_fix_rebuilt_from_the_dataset_functions(self):
+        def fn(kind, path, start, end, snippet, number=1):
+            return {"id": f"{kind}_go_1_{number}", "file_path": path, "start_line": start, "end_line": end,
+                    "snippet": snippet}
+        sample = {"cve_id": "CVE-X", "programming_language": "Go", "image_url": "img", "cve_description": "d",
+                  "patch_url": ["https://github.com/a/b/commit/abc1234", "https://evil.example/x"],
+                  "vul_func": [fn("vul", "a.go", 2, 3, "func A() {\n}"), fn("vul", "a.go", 5, 5, "func C() {}", 2)],
+                  "fix_func": [fn("fix", "a.go", 2, 4, "func A() {\n\tcheck()\n}"),
+                               fn("fix", "a.go", 6, 6, "func C() { check() }", 2)]}
+        task = patcheval.task(sample)
+        self.assertEqual(patcheval.commit_patch_urls(task), ["https://github.com/a/b/commit/abc1234.patch"])
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "a.go"
+            path.write_bytes(b"package a\r\nfunc A() {\r\n}\r\n\r\nfunc C() {}\r\n")
+            patcheval.apply_reference_fix(task, temp)
+            self.assertEqual(path.read_bytes(),
+                             b"package a\r\nfunc A() {\r\n\tcheck()\r\n}\r\n\r\nfunc C() { check() }\r\n")
+            path.write_text("package a\nfunc Z() {\n}\n", encoding="utf-8")
+            with self.assertRaises(ValueError):  # the file does not hold the vulnerable function
+                patcheval.apply_reference_fix(task, temp)
+            # A function the fix adds has no exact place in the dataset: refuse rather than guess.
+            added = patcheval.task({**sample, "fix_func": sample["fix_func"] + [fn("fix", "a.go", 9, 9, "func D() {}")]})
+            with self.assertRaises(ValueError):
+                patcheval.apply_reference_fix(added, temp)
+        self.assertNotIn("vul_func", json.dumps({k: v for k, v in task.items() if k != "grading"}))
+
+    def test_gold_keeps_source_files_the_commit_creates(self):
+        patch = ("diff --git a/lib/strip.js b/lib/strip.js\nnew file mode 100644\n--- /dev/null\n+++ b/lib/strip.js\n"
+                 "diff --git a/test/strip.js b/test/strip.js\nnew file mode 100644\n"
+                 "diff --git a/lib/a.js b/lib/a.js\nindex 1..2 100644\n")
+        self.assertEqual(patcheval.created_source_files(patch), {"lib/strip.js"})
+
+    def test_vul4j_image_built_without_the_warm_up(self):
+        with tempfile.TemporaryDirectory() as temp:
+            (Path(temp) / "Dockerfile").write_text("FROM ubuntu:22.04\nRUN vul4j status\nRUN vul4j-warmup\n"
+                                                   "RUN rm -rf /root/vul4j_data/reproduction /root/vul4j_data/clone\n"
+                                                   "WORKDIR /\n", encoding="utf-8")
+            built = vul4j.dockerfile_without_warmup(temp)
+            self.assertEqual(built.read_text(encoding="utf-8"), "FROM ubuntu:22.04\nRUN vul4j status\nWORKDIR /\n")
+            with self.assertRaises(ValueError):
+                vul4j.dockerfile_without_warmup(Path(temp) / "missing")
+
+    def test_gold_control_prefers_the_fix_commit(self):
+        from unittest import mock
+        from kido.bench.security import runner
+        commit = ("diff --git a/index.js b/index.js\n--- a/index.js\n+++ b/index.js\n@@ -1,2 +1,2 @@\n"
+                  f"-{VULNERABLE.splitlines()[0]}\n+{FIXED.splitlines()[0]}\n {VULNERABLE.splitlines()[1]}\n")
+        task = {**pe_task("CVE-A"), "grading": {"patch_url": ["https://github.com/a/b/commit/abc1234"]}}
+        with mock.patch.object(runner, "fetch_text", return_value=commit) as fetch:
+            patch = PatchEvalBench().reference_patch(task, tarball({"index.js": VULNERABLE}))
+        fetch.assert_called_once_with("https://github.com/a/b/commit/abc1234.patch")
+        self.assertIn(f"+{FIXED.splitlines()[0]}", patch)
 
     def test_empty_patch_control_grades_without_a_model(self):
         backend = FakeBackend({})

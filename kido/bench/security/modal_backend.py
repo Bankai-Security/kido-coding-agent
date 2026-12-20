@@ -40,6 +40,10 @@ GO_VERSION = "1.26.1"
 GOPLS_VERSION = "v0.25.0"
 
 
+# An image name of the form ``dockerfile:<path>`` is built by Modal from that Dockerfile (context: its folder).
+DOCKERFILE_PREFIX = "dockerfile:"
+
+
 def kido_requirements(root=KIDO_ROOT):
     """Kido's runtime dependencies and its tree-sitter and navigation extras, read from pyproject.toml."""
     try:
@@ -103,7 +107,11 @@ class ModalBackend:
     def image(self, tag):
         with self._lock:
             if tag not in self._images:
-                self._images[tag] = self.modal.Image.from_registry(tag)
+                if tag.startswith(DOCKERFILE_PREFIX):  # built by Modal from a local Dockerfile, no registry
+                    dockerfile = Path(tag[len(DOCKERFILE_PREFIX):])
+                    self._images[tag] = self.modal.Image.from_dockerfile(dockerfile, context_dir=dockerfile.parent)
+                else:
+                    self._images[tag] = self.modal.Image.from_registry(tag)
             return self._images[tag]
 
     def kido_image(self):

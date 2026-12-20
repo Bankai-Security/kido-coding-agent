@@ -727,17 +727,19 @@ run does not mix prices or quantizations.
 pip install -e ".[bench]" && modal setup
 modal secret create kido-openrouter KIDO_API_KEY=sk-or-...
 git clone https://github.com/bytedance/PatchEval   # for patcheval/datasets/patcheval_verified.json
+git clone https://github.com/tuhh-softsec/vul4j      # Modal builds the grading image from its Dockerfile
 DATA=PatchEval/patcheval/datasets/patcheval_verified.json
 
-# 1. Check the grader, free of model calls: an empty patch must fail (Vul4J: the reference fix must pass too).
+# 1. Check the grader, free of model calls: an empty patch must fail, the reference fix must pass.
 python -m kido.bench.security patcheval --dataset $DATA --sample 2 --control empty --out runs/grader
-python -m kido.bench.security vul4j --ids VUL4J-10 --control gold --out runs/grader-vul4j
-# 2. Pilot: 8 CVEs stratified by language plus 2 Vul4J tasks, with a spend cap.
-python -m kido.bench.security patcheval --dataset $DATA --sample 8 --seed 1 --max-cost 1 --out runs/pilot --dry-run
-python -m kido.bench.security patcheval --dataset $DATA --sample 8 --seed 1 --max-cost 1 --out runs/pilot
-python -m kido.bench.security vul4j --sample 2 --seed 1 --max-cost 1 --out runs/pilot-vul4j
+python -m kido.bench.security patcheval --dataset $DATA --sample 12 --control gold --out runs/grader-gold
+python -m kido.bench.security vul4j --build-from vul4j --ids VUL4J-10 --control gold --out runs/grader-vul4j
+# 2. Pilot: 8 CVEs stratified by language plus 2 Vul4J tasks, with spend caps.
+python -m kido.bench.security patcheval --dataset $DATA --sample 8 --seed 1 --max-cost 1 --max-modal-cost 2 --out runs/pilot --dry-run
+python -m kido.bench.security patcheval --dataset $DATA --sample 8 --seed 1 --max-cost 1 --max-modal-cost 2 --out runs/pilot
+python -m kido.bench.security vul4j --build-from vul4j --sample 2 --seed 1 --max-cost 1 --max-modal-cost 2 --out runs/pilot-vul4j
 # 3. Full runs.
-python -m kido.bench.security patcheval --dataset $DATA --concurrency 30 --max-cost 10 --out runs/patcheval
+python -m kido.bench.security patcheval --dataset $DATA --concurrency 30 --max-cost 12 --max-modal-cost 17 --out runs/patcheval
 python -m kido.bench.security report runs/patcheval
 # SWE-bench: grader check, then a pilot with commands.
 python -m kido.bench.security swebench --sample 2 --control gold --out runs/grader-swe
@@ -746,6 +748,17 @@ python -m kido.bench.security swebench --sample 10 --commands --max-cost 2 --out
 
 `--strong-model` (with `--strong-provider-order`) names a stronger OpenRouter model for the steps where Kido
 is stuck; its calls count toward the same token cap and spend cap.
+
+**Spend caps.** `--max-cost` caps model spend; `--max-modal-cost` caps Modal spend, estimated at list prices.
+A task starts only while the Modal spend so far, plus a reserve for every task still running, stays under the
+cap, so a run stops early rather than overshoot. Modal's dashboard has the exact figure.
+
+**Grader checks.** `--control gold` grades each task's reference fix. For PatchEval it applies the fix commit
+from GitHub (the files the dataset names as fixed, plus source files the commit adds), or else rebuilds the
+fixed functions from the dataset; tasks whose reference cannot be rebuilt exactly are reported as errors.
+`tuhhsoftsec/vul4j:latest` predates `vul4j evaluate`, so `--build-from <vul4j clone>` has Modal build the
+image from the repository's Dockerfile, without its final step that reproduces all 79 vulnerabilities (hours of
+build time that only warms Maven's cache).
 
 **Run directory contents:**
 - `results.jsonl`: one record per task, with Kido's status, tokens, provider-reported cost, the diff, the

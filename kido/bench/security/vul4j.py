@@ -18,6 +18,7 @@ import io
 import json
 import random
 import shlex
+from pathlib import Path
 
 NAME = "vul4j"
 DEFAULT_IMAGE = "tuhhsoftsec/vul4j:latest"
@@ -57,6 +58,23 @@ def select(rows, ids=None, sample=None, seed=0, limit=None):
         chosen = random.Random(seed).sample(rows, min(sample, len(rows)))
         return sorted(chosen, key=lambda r: rows.index(r))
     return rows[:limit] if limit else rows
+
+
+# The Dockerfile's last steps reproduce all 79 vulnerabilities to warm Maven's cache: hours of build time.
+# Grading has the network, so the cache only saves download time; a build without them is minutes.
+WARMUP_LINES = ("RUN vul4j-warmup", "RUN rm -rf /root/vul4j_data/reproduction /root/vul4j_data/clone")
+
+
+def dockerfile_without_warmup(repo_dir):
+    """Write ``Dockerfile.kido`` in a Vul4J checkout: its Dockerfile without the warm-up. Returns the path."""
+    source = Path(repo_dir) / "Dockerfile"
+    if not source.is_file():
+        raise ValueError(f"no Dockerfile in {repo_dir}: pass a clone of github.com/tuhh-softsec/vul4j")
+    lines = source.read_text(encoding="utf-8").splitlines()
+    kept = [line for line in lines if line.strip() not in WARMUP_LINES]
+    target = source.with_name("Dockerfile.kido")
+    target.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    return target
 
 
 def task(row, image=DEFAULT_IMAGE):
