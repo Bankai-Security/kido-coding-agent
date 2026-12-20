@@ -187,7 +187,9 @@ class PatchEvalTests(unittest.TestCase):
                 with tarfile.open(fileobj=io.BytesIO(result.stdout)) as archive:
                     patches = [name for name in archive.getnames() if name.endswith("/fix.patch")]
                     self.assertEqual(patches, [expected])
-            self.assertTrue((root / "workspace/fix.patch").is_file())
+            # Removed from the throwaway prepare container only when the project is /workspace itself.
+            self.assertFalse((root / "workspace/fix.patch").exists())
+            self.assertTrue((root / "workspace/project/fix.patch").is_file())
 
     def test_grading_matches_the_official_evaluator(self):
         path, content = patcheval.evaluation_input({}, "diff")
