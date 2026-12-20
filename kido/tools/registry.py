@@ -57,7 +57,9 @@ class ToolRegistry:
         for name, (description, props, operation) in schemas.items():
             self.register(ModificationTool(self.changes, name, description, props, operation))
         from kido.tools.revert import RevertChangesTool
+        from kido.tools.variants import FindVariantsTool
         self.register(RevertChangesTool(self.changes, self.workspace))
+        self.register(FindVariantsTool(self.changes, self.workspace, self.index))
         for name in ("get_repository_map","find_symbol","get_symbol_definition","find_references","get_dependencies","get_file_context","search_repository"):
             self.register(RepoTool(self.index,name))
         from kido.tools.buildlog import AnalyzeBuildLogTool
