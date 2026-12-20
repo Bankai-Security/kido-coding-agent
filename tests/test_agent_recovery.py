@@ -79,6 +79,21 @@ class RepeatLoopTests(unittest.TestCase):
         self.assertEqual(outcome["status"], "completed")
         shutil.rmtree(temp, ignore_errors=True)
 
+    def test_stalled_step_hands_the_existing_conversation_to_strong_provider(self):
+        from kido.agent.engine import KidoAgent
+        search = tool("search_code", query="latex")
+        for responses in ([search] * 4, ["invalid"] * 3):
+            with self.subTest(response=responses[0]), tempfile.TemporaryDirectory() as temp:
+                agent = KidoAgent(root=Path(temp), provider=ScriptedProvider(responses), autonomous=True,
+                                  lookup_client=False, budget={"max_steps": 8, "max_protocol_errors": 2})
+                agent.strong_provider = ScriptedProvider([final("recovered")])
+                try:
+                    outcome = agent.run_structured("inspect project")
+                    self.assertEqual(outcome["answer"], "recovered")
+                    self.assertEqual(agent.usage["strong_model_calls"], 1)
+                finally:
+                    agent.close(purge=True)
+
 
 
 class EditErrorTests(unittest.TestCase):
