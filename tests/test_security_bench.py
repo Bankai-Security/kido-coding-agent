@@ -105,6 +105,28 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("+++ b/build/out.txt", diff)  # ignored by the project, still part of the patch
         self.assertTrue(diff.endswith("\n"))
 
+    def test_diff_keeps_crlf_line_endings_whatever_gitattributes_says(self):
+        original = b"class A {\r\n    int x = 1;\r\n    int y = 2;\r\n}\r\n"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "repo"
+            pristine = Path(temp) / "pristine"
+            for folder in (root, pristine):
+                folder.mkdir()
+                (folder / ".gitattributes").write_bytes(b"* text=auto eol=lf\n*.java ident\n")
+                (folder / "A.java").write_bytes(original)
+            common.init_baseline(root)
+            self.assertEqual(common.workspace_diff(root), "")  # nothing counts as changed after the baseline
+            (root / "A.java").write_bytes(original.replace(b"int x = 1;", b"int x = 0;"))
+            diff = common.workspace_diff(root)
+            self.assertIn("-    int x = 1;\r\n+    int x = 0;\r\n", diff)
+            # The patch applies to an untouched copy of the project, as a grader applies it.
+            git(pristine, "init", "-q")
+            (Path(temp) / "kido.patch").write_bytes(diff.encode("utf-8"))
+            done = subprocess.run(["git", "-c", "core.autocrlf=false", "apply", str(Path(temp) / "kido.patch")],
+                                  cwd=pristine, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual((pristine / "A.java").read_bytes(), (root / "A.java").read_bytes())
+
     def test_removing_git_tolerates_its_background_maintenance(self):
         from unittest import mock
         with tempfile.TemporaryDirectory() as temp:
