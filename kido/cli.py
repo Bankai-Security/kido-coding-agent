@@ -56,6 +56,9 @@ def handle_event(event, data):
             console.print("[red]Tool failed[/red]")
     elif event == "error":
         console.print(f"Agent error: {data['message']}", style="red", markup=False)
+    elif event == "retry":
+        console.print(f"[yellow]Model request failed ({data['reason']}); retry {data['attempt']}/{data['of']} "
+                      f"in {data['wait']}s[/yellow]")
     elif event == "model_chunk":
         console.print(f"[dim]Generating… {data['characters']} chars received[/dim]", end="\r")
 
@@ -98,8 +101,8 @@ def main():
         return console.input("Run this command? [y/N] ").strip().lower() in {"y", "yes"}
 
     config = load_config(workspace)
-    agent = KidoAgent(root=workspace, permission_prompt=approve_change, mode=args.mode, model=args.model)
-    agent.registry.command_runner.approve = approve_command
+    agent = KidoAgent(root=workspace, permission_prompt=approve_change, mode=args.mode, model=args.model,
+                      command_prompt=approve_command)
     sessions = SessionStore(config.get("session_persistence", True))
     session_id = args.resume or sessions.create()
     if args.resume:
@@ -124,7 +127,7 @@ def main():
     console.print(f"Model: {getattr(agent.provider, 'model', MODEL_NAME)}", justify="center")
     console.print("v0.6.0", justify="center")
     console.print(f"Workspace: {workspace}", justify="center", markup=False)
-    console.print("Mode: Read-only tools and approved edits", justify="center")
+    console.print("Mode: Read-only tools, approved edits and approved test runs", justify="center")
     console.print("[dim]/help /clear /tools /index /reindex /repo /context /git /exit[/dim]")
 
     while True:

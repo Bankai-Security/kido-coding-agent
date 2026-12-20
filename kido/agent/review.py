@@ -5,6 +5,7 @@ checks. It can send the agent back once with concrete issues; after that it
 only writes the PR text.
 """
 
+from kido.agent.engine import MAX_OUTPUT_CEILING
 from kido.agent.protocol import ProtocolError, _load
 from kido.tools.buildlog import digest_evidence
 from kido.tools.guard import check_test_weakening
@@ -128,14 +129,14 @@ class SelfReviewer:
         """One review call, retried once when the reply is not a complete JSON object."""
         provider = self.agent.provider
         limit = getattr(provider, "max_tokens", None)
-        raised = isinstance(limit, int) and limit < REVIEW_MAX_TOKENS
-        if raised:
+        if isinstance(limit, int) and limit < REVIEW_MAX_TOKENS:
             provider.max_tokens = REVIEW_MAX_TOKENS
         try:
             for attempt in range(2):
                 self.agent.model_calls += 1
                 raw = provider.chat(messages, structured=True)
                 self.agent.record_usage(messages, raw)
+                cut_off = getattr(provider, "last_finish_reason", None) == "length"
                 try:
                     data = _load(raw)
                     if not isinstance(data, dict):
@@ -144,8 +145,11 @@ class SelfReviewer:
                 except ProtocolError:
                     if attempt:
                         raise
+                    if cut_off and isinstance(provider.max_tokens, int):
+                        # Reasoning used the room the JSON needed: the retry gets twice as much.
+                        provider.max_tokens = min(provider.max_tokens * 2, MAX_OUTPUT_CEILING)
                     messages = [*messages, {"role": "assistant", "content": str(raw or "")[:2000]},
                                 {"role": "user", "content": RETRY_PROMPT}]
         finally:
-            if raised:
+            if getattr(provider, "max_tokens", None) != limit:
                 provider.max_tokens = limit

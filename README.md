@@ -85,6 +85,12 @@ system.
   dependencies, file context and ranked search.
 - **Read-only Git:** status, diff, log, show and current branch. Kido never runs a Git command
   that changes the repository.
+- **Run tests (interactive only):** `run_tests` runs the project's test command so the agent can
+  check its own change. You approve every run. The command comes from `validation_commands` or is
+  detected from the project (pytest, unittest, npm, Go, Cargo, Maven, Gradle). The model can only
+  add arguments that narrow the run, such as a test file, and arguments that skip tests are
+  refused. Failures come back as a build-log digest. The tool is available only in `agent` mode,
+  and headless runs never get it.
 
 ### 2. Atomic, Verifiable Changes
 Each write goes to a temporary file and is then atomically renamed into place. Before applying a
@@ -122,8 +128,14 @@ Change sets that make a build pass by weakening tests are rejected. This covers:
 A workspace-specific SQLite index stores paths, languages, content hashes, symbols, imports and
 full-text search data (FTS5 when available). It covers source code, XML, Gradle, properties, shell
 scripts, Jenkinsfiles and Dockerfiles, and refreshes incrementally before each request. Python is
-analyzed with `ast`. Java, Kotlin, Scala and C# classes and methods, and other languages' symbols,
-use a lightweight line-based recognizer.
+analyzed with `ast`. With the optional `treesitter` extra, Java, C#, Go, Rust, JavaScript, TypeScript,
+C, C++, Ruby, PHP and Scala are parsed with tree-sitter:
+- symbols get their full span and the class or type that contains them;
+- `find_references` returns the exact lines that use a name, not text-search hits;
+- syntax checks report real parse errors instead of unbalanced brackets.
+
+Other languages, and installs without the extra, use a lightweight line-based recognizer. Each
+grammar comes from its official wheel, installed with Kido, so nothing is downloaded at run time.
 Retrieved context is ranked and kept within a fixed character budget.
 
 ### 7. Sessions and Workflow
@@ -223,6 +235,7 @@ flowchart LR
     subgraph Providers
         OLL["Ollama"]
         OAI["OpenAI-compatible<br/>(LM Studio, OpenRouter, …)"]
+        CLA["Claude<br/>(Anthropic SDK, prompt caching)"]
     end
 
     CLI --> AGENT
@@ -250,7 +263,7 @@ flowchart LR
 | --- | --- |
 | Language | Python ≥ 3.10 |
 | Terminal UI | prompt-toolkit, rich |
-| Model access | httpx (Ollama and OpenAI-compatible chat completions, streaming) |
+| Model access | httpx (Ollama and OpenAI-compatible chat completions, streaming); `anthropic` SDK for Claude (optional extra) |
 | Indexing and state | SQLite, FTS5, Python `ast` |
 | Service | Starlette, uvicorn (optional `server` extra) |
 | Testing | `unittest`, Starlette TestClient |
@@ -301,12 +314,15 @@ flowchart LR
   - [Ollama](https://ollama.com) running locally with the configured model pulled (default
     `qwen2.5-coder:3b`)
   - an OpenAI-compatible endpoint (LM Studio, OpenRouter or similar)
+  - Claude through Anthropic's API (install the `anthropic` extra, see [Claude](#claude))
 
 ### Install
 
 ```bash
 python -m pip install -e .            # CLI
 python -m pip install -e ".[server]"  # CLI + kido serve
+python -m pip install -e ".[anthropic]"  # CLI + the Claude provider
+python -m pip install -e ".[treesitter]"  # CLI + tree-sitter symbols, references and syntax checks
 pipx install .                        # isolated executable install
 ```
 
@@ -343,34 +359,67 @@ endpoint, model or API key.
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `provider` | `ollama` | `ollama`, `openai-compatible`, `openai`, `openrouter` or `lm-studio` |
+| `provider` | `ollama` | `ollama`, `openai-compatible`, `openai`, `openrouter`, `lm-studio` or `anthropic` |
 | `model` | `qwen2.5-coder:3b` | Model name passed to the provider |
 | `endpoint` | `http://127.0.0.1:11434` | Provider base URL. `host`, `host/v1`, `host/api/v1` and full `/chat/completions` URLs are all accepted |
 | `api_key` | none | Bearer key for OpenAI-compatible endpoints. Set it globally or through `KIDO_API_KEY`, never in project TOML |
 | `context_window` | `8192` | Ollama context window |
 | `temperature` | `0.1` | Sampling temperature |
 | `timeout` | `180` | Model request timeout in seconds |
+| `max_retries` | `5` | Retries of a model request that failed with HTTP 408, 429, 500, 502, 503 or 504 or a network error. Waits follow `Retry-After` / `X-RateLimit-Reset`, otherwise double from 2 s up to 60 s (OpenAI-compatible providers) |
+| `max_retry_wait` | `120` | Longest wait, in seconds, for one retry. A provider that asks for longer (for example a used-up daily quota) ends the request at once |
 | `max_steps` | `10` | Tool-loop steps per turn (headless default: 40) |
 | `max_history_turns` | `3` | Conversation turns kept in context |
 | `max_observation_length` | `6000` | Tool output characters returned to the model |
-| `max_output_tokens` | `1024` | Model output token limit (headless default: 4096) |
+| `max_output_tokens` | `1024` | Model output token limit, reasoning included (headless default: 16384). A reply cut off by the limit is retried with twice the room, up to 32768 |
+| `reasoning_effort` | none (model default) | OpenRouter reasoning effort: `max`, `xhigh`, `high`, `medium`, `low`, `minimal` or `none`. For Claude, the effort level (`low`, `medium`, `high`, `xhigh` or `max`). Not read from a workspace `.kido.toml` in headless runs |
+| `refusal_fallback` | `true` | Claude only: when a model that supports it declines a request, the API runs it on a fallback model instead |
 | `history_char_budget` | `48000` | Conversation size that triggers compaction of older tool outputs (headless default: 60000) |
 | `max_total_tokens` | `0` (no cap) | Total prompt and completion tokens per run (headless default: 400000) |
 | `max_protocol_errors` | `2` | Consecutive malformed model replies before giving up (headless default: 3) |
 | `context_budget` | `6000` | Characters of retrieved code excerpts added to a request (headless default: 3000) |
 | `lookups` | `true` | Enable OSV and package-registry lookups (see [Security Model](#security-model)) |
-| `tool_calling` | `auto` | `auto` (native for `openai`/`openrouter`, JSON otherwise), `native` or `json` |
+| `tool_calling` | `auto` | `auto` (native for `openai`/`openrouter`/`anthropic`, JSON otherwise), `native` or `json` |
 | `session_persistence` | `true` | Store conversations locally |
+| `price_input` / `price_output` | none | Dollars per million prompt and completion tokens, for `usage.cost_usd`. Not read from a workspace `.kido.toml` in headless runs |
+| `price_cache_read` / `price_cache_write` | `price_input` | Dollars per million prompt tokens read from or written to a provider's cache |
+| `validation_commands` | `[]` (detect) | Test commands, each a string (`"pytest -q"`) or an argument list. `run_tests` and `/test` use the first one |
+| `command_timeout` | `600` | Seconds before a test run or `/run` command is stopped |
 
 | Environment variable | Purpose |
 | --- | --- |
 | `KIDO_PROVIDER` / `KIDO_MODEL` / `KIDO_ENDPOINT` / `KIDO_API_KEY` | Override provider settings |
+| `KIDO_REASONING_EFFORT` | Override `reasoning_effort` |
 | `KIDO_STATE_DIR` | Move all local state (index, tasks, sessions) into one directory |
 | `KIDO_SERVICE_TOKEN` | Bearer token required by `kido serve` (at least 16 characters) |
 | `KIDO_MAX_RUNS` | Maximum concurrent service runs (default `4`) |
 | `KIDO_LOOKUPS` | Set to `0` to disable OSV and registry lookups |
 | `PORT` / `KIDO_PORT` | Port for `kido serve` (Railway and similar platforms set `PORT`) |
 | `KIDO_HOST` | Address for `kido serve` (`0.0.0.0` in the container image; `::` for IPv6 private networks) |
+| `KIDO_PRICE_INPUT` / `KIDO_PRICE_OUTPUT` / `KIDO_PRICE_CACHE_READ` / `KIDO_PRICE_CACHE_WRITE` | Override the prices above |
+| `KIDO_AUTO_RESUME` | Set to `0` so that `kido serve` does not resume interrupted runs at startup (they wait for `/resume`) |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Export OpenTelemetry traces from `kido serve` over OTLP/HTTP (needs the `otel` extra; other `OTEL_*` variables apply) |
+
+
+### Claude
+
+Set `provider = "anthropic"` (or `KIDO_PROVIDER=anthropic`) and install the extra:
+`python -m pip install -e ".[anthropic]"`. The model defaults to `claude-opus-5-5`. The key comes
+from `KIDO_API_KEY`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, or, on your own machine, from
+`ant auth login`.
+
+- **Prompt caching.** The tools and system prompt are cached together, and the cache follows the
+  conversation as it grows. Each step pays full price only for what it added. `usage` reports
+  `cache_read_tokens` and `cache_write_tokens`.
+- **Thinking.** Current Claude models always think, and `reasoning_effort` sets how much. Their
+  thinking blocks are sent back unchanged. When history compaction rewrites an earlier message, the
+  blocks after it are dropped, because the API rejects blocks whose earlier conversation has changed.
+- **Output limit.** At least 64,000 tokens per reply, since thinking counts against it. Only generated
+  tokens are billed.
+- **Refusals.** With `refusal_fallback` on, a request the model declines is re-run on a fallback model
+  by the API. A request that is still declined ends the run with an error.
+- **Retries.** Rate limits, overload (HTTP 529) and dropped connections are retried as for other
+  hosted providers.
 
 ---
 
@@ -392,7 +441,7 @@ result.status          # completed | no_change | escalated | guard_rejected | ga
 result.changed_files   # [{path, op, diff, content, before_sha}]
 result.escalation      # proposed CI pipeline change, if any
 result.violations      # test-integrity guard findings
-result.usage           # model_calls, prompt_tokens, completion_tokens, total_tokens, estimated
+result.usage           # model_calls, prompt_tokens, completion_tokens, total_tokens, estimated, cost_usd, cost_source
 result.checks          # per-file syntax results: [{path, ok, kind, errors, hard}]
 result.review          # {verdict: approve | revise | unavailable, issues, revisions}
 result.pr_description  # markdown PR body, when the review succeeded
@@ -422,10 +471,33 @@ Every endpoint except health requires `Authorization: Bearer <token>`.
 | `POST` | `/v1/runs/{id}/messages` | Send the next turn of an interactive session |
 | `POST` | `/v1/runs/{id}/approvals` | `{change_id, decision: approve \| reject \| session}` |
 | `POST` | `/v1/runs/{id}/cancel` | Stop a run or close a session |
+| `POST` | `/v1/runs/{id}/resume` | Continue an `interrupted` run: `{repo: {token}}` for a private repository |
 
 Finished results are saved under `KIDO_STATE_DIR` for 24 hours, so a caller can still collect
-them after the service restarts. Runs that were still in progress when the service stopped are
-lost and should be started again.
+them after the service restarts.
+
+**Restarts.** Remediation and pipeline runs save a checkpoint after every step. A checkpoint holds the run's
+request without its fetch token, the conversation, and each changed file. When the service starts, every
+run that was in progress becomes `interrupted` and is resumed:
+
+- Kido re-clones the exact commit, puts the changed files back and continues from the next step, so the
+  caller keeps the same run ID.
+- A private repository cannot be fetched without its token, which is never stored. Such a run stays
+  `interrupted` until the caller sends `POST /v1/runs/{id}/resume` with `repo.token`.
+- Event IDs of a resumed run jump forward, so a client reconnecting with `Last-Event-ID` receives only new
+  events. Events from before the restart are not replayed.
+- Interactive sessions are not checkpointed, because their approvals wait on a person. They are lost on a
+  restart.
+
+Checkpoints live next to results, so without a persistent `KIDO_STATE_DIR` they do not survive a container
+restart.
+
+**Cost and tracing.** `usage.cost_usd` is what a run cost: the provider's own figure where it reports one
+(OpenRouter does), otherwise computed from the configured `price_*` settings, otherwise `null`. Each finished
+run is logged with its tokens and cost. With the `otel` extra and `OTEL_EXPORTER_OTLP_ENDPOINT` set, `kido serve`
+exports OpenTelemetry spans for each run, clone, step, model call and tool call. Spans carry IDs, counts,
+statuses and tool names, never goals, evidence, paths or file contents. Running under
+`opentelemetry-instrument` also works.
 
 A container image is available through the included `Dockerfile`:
 
@@ -466,8 +538,9 @@ routing traffic, and restarts the service if it crashes. The service listens on 
    and keeps state in a temporary directory instead.
 5. Point Bankai at the service: its URL plus the same `KIDO_SERVICE_TOKEN`.
 
-Runs that are in progress when Railway redeploys or restarts the service are lost, and Bankai should
-start them again. Finished results are kept for 24 hours. OpenRouter's activity page lists Kido's calls
+Runs in progress when Railway redeploys or restarts the service are resumed from their last checkpoint
+if a volume holds `KIDO_STATE_DIR` (step 4). Otherwise they are lost, and Bankai should start them again.
+Finished results are kept for 24 hours. OpenRouter's activity page lists Kido's calls
 under the app name "Kido".
 
 ---
@@ -528,7 +601,11 @@ kido bench --scenario log4j-maven-property --tool-calling native
 
 OSV and registry answers come from per-scenario fixtures, so runs are repeatable; pass
 `--live-lookups` to query the real services. The report shows pass or fail per check, status,
-steps, tokens and time, plus the pass rate and median token use.
+steps, tokens and time, plus the pass rate and median token use. A run that ended in an error (a
+rate limit, a used-up quota, a network failure) is shown as `ERROR` with its reason and is not
+scored: the pass rate and medians cover attempted runs, the errors are counted beside them, and
+`pass_rate_all` in the JSON report is the strict rate over every run. The JSON report also keeps
+each run's diff, any pipeline escalation, the self-review's issues and the full summary.
 
 ---
 

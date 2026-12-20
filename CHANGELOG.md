@@ -1,6 +1,55 @@
 # Changelog
 
 ## Unreleased
+- Claude provider (`provider = "anthropic"`, optional `anthropic` extra), built on the official SDK and
+  defaulting to `claude-opus-5-5`:
+  - Prompt caching: a breakpoint on the system prompt (covering the tools) plus automatic caching of the
+    growing conversation. `usage` gains `cache_read_tokens` and `cache_write_tokens`.
+  - Thinking blocks are sent back unchanged. When history compaction rewrites an earlier message, the
+    blocks after it are dropped instead of being rejected by the API. A rejection that still happens drops
+    every block and retries once.
+  - `reasoning_effort` sets Claude's effort. No sampling parameters are sent. The output limit is at least
+    64,000 tokens.
+  - Server-side refusal fallback on the models that support it (`refusal_fallback`, on by default). A
+    request that is still declined ends the run with `ModelRefused`.
+  - SDK errors go through Kido's retry handling, so waits honour `retry-after`, can be cancelled and are
+    reported as `retry` events. HTTP 529 (overloaded) is now retried for every provider.
+  - `kido serve` accepts `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` in place of `KIDO_API_KEY`.
+- Tree-sitter parsing (optional `treesitter` extra) for Java, C#, Go, Rust, JavaScript, TypeScript, C, C++,
+  Ruby, PHP and Scala, from the official grammar wheels (nothing is downloaded at run time):
+  - Symbols have their full line span and enclosing class or type (Go methods: their receiver).
+    `get_symbol_definition` returns the whole body, accepts `Class.method`, and lists other definitions
+    with the same name. `find_symbol` lists exact matches first.
+  - `find_references` returns the lines that use a name, grouped by file, with where it is defined. It
+    falls back to text search for languages without a grammar. Python gets the same, from `ast`.
+  - Syntax checks report parse errors (such as `int x = ;`) instead of only unbalanced brackets. They stay
+    warnings, so a grammar that lags new syntax cannot block an edit.
+  - Files with parse errors, and fragments, still get the line-based recognizer's symbols.
+  - The index schema changed. An existing index is rebuilt once, and files are re-analyzed when a grammar
+    is installed later.
+- `kido serve` resumes runs after a restart:
+  - Remediation and pipeline runs save a checkpoint after every step: the request (never the fetch token),
+    the conversation, loop state, usage and each changed file's original and current content.
+  - At startup, each run that was in progress becomes `interrupted` and is resumed in a fresh clone of the
+    same commit, from the next step, with the same run ID. Event IDs jump forward so reconnecting clients
+    miss nothing new.
+  - A private repository needs its token again: `POST /v1/runs/{id}/resume` with `repo.token`.
+    `KIDO_AUTO_RESUME=0` leaves every interrupted run waiting for that call.
+  - Interactive sessions are still not resumable.
+  - `run_task` takes `checkpoint=` and `resume=` for callers that keep their own checkpoints.
+- Run cost: `usage.cost_usd` and `usage.cost_source`. The cost comes from the provider's report (OpenRouter's
+  `usage.cost`) or from `price_input`, `price_output`, `price_cache_read` and `price_cache_write` (dollars per
+  million tokens, or `KIDO_PRICE_*`). With neither it is `null`. A cloned repository's `.kido.toml` cannot set
+  prices. `kido serve` logs each finished run's tokens and cost. OpenAI-style cached-token counts are recorded.
+- OpenTelemetry tracing (optional `otel` extra): spans for runs, clones, steps, model calls and tools, with IDs,
+  counts and statuses only. `kido serve` exports over OTLP/HTTP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+- `run_tests` tool for interactive sessions: the agent can run the project's test command to check its
+  change, and you approve each run. The command comes from `validation_commands` (a string or an argument
+  list) or is detected. The model can only add arguments that narrow the run, and arguments that skip tests
+  (`-DskipTests`, `--collect-only`, `-x test`, `-run '^$'`) are refused. Output is reduced to a build-log
+  digest. Available in `agent` mode only, never in headless runs. On Windows, commands such as `npm` are
+  resolved through `PATH`, so `npm.cmd` is found. `command_timeout` now applies to command runs and
+  defaults to 600 seconds (it was a fixed 120).
 - Recovery when the model gets stuck:
   - `edit_file` failures say what to do next. A missing `old_text` explains how to add code; text
     that differs only in indentation is shown as it really appears, with its line; text found in
@@ -11,6 +60,31 @@
   - `search_code` reports where matches concentrate when it hits its result limit.
   - The JSON protocol accepts a registered tool's name in `action`
     (`{"action": "read_file", "path": ...}`), and `finish`/`done` for `final`.
+- Reasoning models:
+  - A reply cut off by the output limit (`finish_reason: "length"`, often mid-reasoning) is no longer
+    treated as a malformed reply. Its partial tool calls are not run; the request is retried with twice
+    the output limit, up to 32768 tokens, and the run gives up only after five cut-off replies in a row.
+    The self-review retry gets the same extra room. Cut-off replies are counted in `usage` and in
+    `kido bench` results, alongside `model_calls`.
+  - New `reasoning_effort` setting (`KIDO_REASONING_EFFORT`), sent to OpenRouter as `reasoning.effort`.
+    Unset, the model's default applies. A workspace `.kido.toml` cannot set it in headless runs.
+  - The OpenAI-compatible provider reads streamed reasoning, so cancellation stays responsive while a
+    model thinks, and keeps it and the finish reason on `last_reasoning` / `last_finish_reason`.
+  - The headless output limit is 16384 tokens (was 4096): it is a ceiling, and reasoning counts against it.
+- Provider errors:
+  - OpenAI-compatible requests that fail with HTTP 408, 429, 500, 502, 503 or 504, or a network error,
+    are retried up to `max_retries` (5) times. The wait follows `Retry-After` or OpenRouter's
+    `X-RateLimit-Reset`, otherwise it doubles from 2 s up to 60 s with jitter. A provider that asks for a
+    longer wait than `max_retry_wait` (120 s) ends the request at once with `ProviderUnavailable`, which
+    names the wait. Other errors (bad request, missing key, no credits) are not retried. Cancelling a run
+    stops a wait at once. Each retry is a `retry` event, and `usage` and `kido bench` count them.
+  - A run that ends in an error keeps its step count (it was reported as 0).
+- `kido bench` reports:
+  - Errored runs (rate limits, used-up quotas, network failures) are shown as `ERROR` with their reason
+    and are not scored: the pass rate and medians cover attempted runs, `errors` counts the rest, and
+    `pass_rate_all` keeps the strict rate. The exit code is 0 only when every run was attempted and passed.
+  - The JSON report keeps each run's diff (up to 20,000 characters per file), its pipeline escalation,
+    the self-review's issues and the full summary (it was cut at 300 characters).
 - Hosting:
   - `kido serve` listens on `PORT`/`KIDO_PORT` and `KIDO_HOST`, and fills in the OpenRouter or OpenAI
     endpoint when none is set.
