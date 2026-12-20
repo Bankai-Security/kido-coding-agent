@@ -50,6 +50,10 @@ def _add_run_arguments(parser):
                             "(never the grader). Stops early when one passes them all. Multiplies cost (default 1)")
     model.add_argument("--max-cost", type=float, default=5.0,
                        help="Stop starting new tasks once model spend reaches this many USD (default 5; 0 = no cap)")
+    model.add_argument("--max-modal-cost", type=float, default=0,
+                       help="Start a task only while estimated Modal spend, with a reserve for tasks still "
+                            "running, stays under this many USD (0 = no cap). Estimated at list prices; "
+                            "Modal's dashboard has the real figure")
     model.add_argument("--no-review", action="store_true", help="Skip Kido's self-review pass")
     model.add_argument("--submit-any-diff", action="store_true",
                        help="Submit the workspace diff whatever Kido's status, even guard_rejected or error")
@@ -68,7 +72,7 @@ def _add_run_arguments(parser):
     infra.add_argument("--secret", default="kido-openrouter", help="Modal secret holding KIDO_API_KEY")
     parser.add_argument("--control", choices=("empty", "gold"),
                         help="Check the grader without a model: an empty patch must fail; the reference fix "
-                             "(Vul4J and SWE-bench) must pass")
+                             "must pass (PatchEval: rebuilt from the dataset's fixed functions)")
     parser.add_argument("--retry-errors", action="store_true", help="Re-run tasks whose earlier attempt errored")
     parser.add_argument("--dry-run", action="store_true", help="Show the tasks and limits; start nothing")
 
@@ -83,6 +87,9 @@ def build_parser():
     vj = commands.add_parser("vul4j", help="Vul4J (79 Java vulnerabilities with PoV tests)")
     vj.add_argument("--dataset", help="vul4j_dataset.csv (default: read from the Vul4J image)")
     vj.add_argument("--image", default=vul4j.DEFAULT_IMAGE, help="Vul4J image (default %(default)s)")
+    vj.add_argument("--build-from", metavar="DIR",
+                    help="Have Modal build the image from a clone of the Vul4J repository (its Dockerfile without "
+                         "the hours-long warm-up), instead of pulling --image")
     _add_run_arguments(vj)
     sw = commands.add_parser("swebench", help="SWE-bench (Verified by default: 500 Python issues); needs "
                                                "pip install 'swebench>=5'")
@@ -154,6 +161,9 @@ def check_vul4j_image(backend, image):
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    if getattr(args, "build_from", None):
+        from kido.bench.security.modal_backend import DOCKERFILE_PREFIX
+        args.image = DOCKERFILE_PREFIX + str(vul4j.dockerfile_without_warmup(args.build_from).resolve())
     if args.command == "report":
         settings = json.loads((Path(args.out) / "settings.json").read_text(encoding="utf-8"))
         print(format_summary(report(BENCHES[settings["benchmark"]](), args.out)))
@@ -189,13 +199,15 @@ def main(argv=None):
             if args.attempts > 1:
                 print(f"attempts: up to {args.attempts} per task, each with the budget above; cost can grow "
                       f"up to {args.attempts}x")
+        if args.max_modal_cost:
+            print(f"Modal spend cap ${args.max_modal_cost} (estimated)")
         print(f"{args.concurrency} in parallel; results in {args.out}")
         return 0
     if args.command == "vul4j":
         check_vul4j_image(backend_factory(), args.image)
     summary = run(BENCHES[args.command](), tasks, backend_factory(), args.out, settings=settings,
                   concurrency=args.concurrency, max_cost=max_cost, control=args.control,
-                  retry_errors=args.retry_errors)
+                  retry_errors=args.retry_errors, max_modal_cost=args.max_modal_cost or None)
     print()
     print(format_summary(summary))
     return 0
