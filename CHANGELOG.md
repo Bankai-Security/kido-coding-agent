@@ -15,6 +15,10 @@
 - Localization: stack frames resolved to repository files, and failing tests mapped to the code they
   exercise, lead the repository brief. The import-following from the benchmark's test discovery now lives
   in `kido.agent.localize`.
+- Variant analysis: `find_variants` finds copies of the code a fix replaced and other calls to what it
+  changed; runs are shown these leads once before finishing (`RunResult.variants`).
+- Attempts are chosen with each other's verified regression tests (`pooled_tests`) when commands are
+  available, and at least two attempts are made then.
 - `revert_changes`, plus a nudge to revert and change hypothesis after three failing fixes in a row.
 - `run_task(attempts=N)` and `python -m kido.bench.security --attempts N`: several independent fixes, the
   best kept by Kido's own checks only (never the grader).

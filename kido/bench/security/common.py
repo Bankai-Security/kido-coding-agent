@@ -173,6 +173,6 @@ def solve(task, workspace, provider=None, settings=None, on_event=None, validate
                            if result.escalation else None),
             "changed_paths": [c["path"] for c in result.changed_files],
             "regression_test": result.regression_test,
-            "attempts": result.attempts, "chosen_attempt": result.chosen_attempt,
+            "attempts": result.attempts, "chosen_attempt": result.chosen_attempt, "variants": result.variants,
             "diff": diff, "patch": diff if submitted else "",
             "submitted_unfinished": bool(submitted and result.status in UNFINISHED_STATUSES)}

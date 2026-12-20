@@ -110,14 +110,21 @@ system.
   the code they import (Python, JavaScript) or are named after (Java, Go), lead the repository brief.
   Frames in dependencies and the standard library are dropped. With `run_command`, an edit made before any
   reproduction gets a reminder to reproduce first.
+- **Every instance:** `find_variants` lists other places with the code a fix changed: copies of the lines
+  it replaced, and other calls to what it removed or changed (rare calls first; tests and the lines already
+  fixed are left out). Before a run finishes, Kido is shown these leads once, fixes the ones with the same
+  problem and says why the rest are safe. They are in `result.variants`.
 - **Starting over:** `revert_changes` puts Kido's changed files back to their original content and records
   why the approach failed. After three fixes in a row that still fail their check, Kido is told to revert
   and try a different explanation instead of stacking more edits.
 - **Several attempts:** `run_task(..., attempts=N)` makes up to N independent fixes, each from the original
   files with its own budget, and keeps the best by Kido's own checks: the project check, a finished run, a
-  verified regression test, the review verdict, then the smaller diff. It stops early once an attempt passes
-  them all. Later attempts sample more freely and are told why earlier ones were discarded. Cost grows with
-  each attempt; `result.attempts` lists them.
+  verified regression test, the review verdict, then the smaller diff. With commands, every attempt's
+  verified regression test is also run against every other attempt's fix, and the fix that passes the most
+  of them ranks right after the project check: a test written for one fix is an independent check of the
+  others. It stops early once an attempt passes every check (with commands, after at least two attempts).
+  Later attempts sample more freely and are told why earlier ones were discarded. Cost grows with each
+  attempt; `result.attempts` lists them, with `pooled_tests` passed and run.
 - **Cache-friendly history:** once history passes `history_char_budget`, the oldest tool output is trimmed
   in one batch down to 60% of the budget, so the earlier messages, and the provider's prompt cache over
   them, stay unchanged for many steps. `usage` reports `compactions` and `cache_hit_rate`.

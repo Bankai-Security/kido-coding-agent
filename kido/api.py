@@ -47,6 +47,8 @@ class RunResult:
     validation: dict = None
     # The latest verify_regression_test result: verified, command, tests and both exit codes.
     regression_test: dict = None
+    # Other places with the code the fix changed, shown to Kido once before it finished.
+    variants: list = None
     # With attempts > 1: one summary per attempt, and which one was kept (1-based).
     attempts: list = None
     chosen_attempt: int = None
@@ -130,6 +132,10 @@ def restore_file_state(agent, files):
             "before_bytes": _decode(item.get("before")), "diff": ""})
 
 
+VARIANT_REQUEST = (
+    "Before finishing: the code your fix changed also appears elsewhere. Check each place below for the same "
+    "problem and fix the ones that have it; in your summary, say briefly why the others are safe. These are "
+    "leads from a text search, not findings:\n")
 REGRESSION_TEST_REQUEST = (
     "Before finishing: add a regression test for this fix to the project's test suite and prove it with "
     "verify_regression_test (it must fail without your fix and pass with it). If no meaningful test is "
@@ -253,7 +259,9 @@ def run_task(workspace, goal, *, evidence=None, policy=None, provider=None, budg
     from one, in a fresh checkout of the same commit.
     ``attempts`` > 1 makes up to that many independent fixes, each from the original files and with its own
     budget, and keeps the best by Kido's own checks only (see ``attempt_score``). It stops early once an
-    attempt passes every check that ran. Cost grows with each attempt. Not with ``checkpoint``/``resume``.
+    attempt passes every check that ran (with a command executor, after at least two attempts, so their
+    verified regression tests can be run against each other's fixes: ``pooled_tests``). Cost grows with each
+    attempt. Not with ``checkpoint``/``resume``.
     """
     with telemetry.span("kido.run", policy=getattr(resolve_policy(policy), "mode", None), model=model,
                         resumed=bool(resume)) as active:
@@ -273,22 +281,80 @@ def run_task(workspace, goal, *, evidence=None, policy=None, provider=None, budg
 
 
 FINISHED = {"completed": 2, "budget_exhausted": 1, "gave_up": 1}
+DEFAULT_TIMEOUT_POOL = 300
 VALIDATION_RANK = {"passed": 2, "unavailable": 1, None: 1, "failed": 0}
 ATTEMPT_TEMPERATURE = 0.7
 
 
-def attempt_score(result):
+def attempt_score(result, pooled=0):
     """Rank an attempt using only Kido's own checks; higher is better.
 
     Changes that the guard, syntax checks or the project check rejected rank last. Then: the project check
-    passed; the run finished; the regression test was verified; the review approved; the smaller diff."""
+    passed; how many other attempts' verified regression tests this fix passes (``pooled``); the run
+    finished; its own regression test was verified; the review approved; the smaller diff."""
     if not result.changed_files or result.status not in FINISHED:
         return (0,)
     lines = sum(1 for change in result.changed_files for line in (change.get("diff") or "").splitlines()
                 if line[:1] in "+-" and not line.startswith(("+++", "---")))
     verdict = (result.review or {}).get("verdict")
-    return (1, VALIDATION_RANK.get((result.validation or {}).get("status"), 1), FINISHED[result.status],
+    return (1, VALIDATION_RANK.get((result.validation or {}).get("status"), 1), pooled, FINISHED[result.status],
             bool((result.regression_test or {}).get("verified")), verdict == "approve", verdict != "revise", -lines)
+
+
+def _restore_paths(root, paths, own, original):
+    """Put ``paths`` back to the candidate's version (``own``), else to the original bytes."""
+    for path in paths:
+        item = own.get(path) or original.get(path)
+        if item is not None:
+            _write_files(root, [item], "current" if path in own else "before")
+
+
+def pooled_tests(workspace, results, states, executor, timeout=DEFAULT_TIMEOUT_POOL):
+    """Run every attempt's verified regression test against every other attempt's fix.
+
+    A test that failed on the original code and passed on one attempt's fix is an independent check of the
+    others: the fix that passes the most of them most likely fixes the actual problem. Returns, per attempt,
+    ``(passed, run)`` over the other attempts' tests; ``(0, 0)`` when there are none to run. The workspace is
+    left at the original files."""
+    from kido.tools.guard import is_test_file
+    oracles = []
+    for index, result in enumerate(results):
+        test = result.regression_test or {}
+        files = [item for item in states[index] if is_test_file(item["path"]) and item.get("current") is not None]
+        if test.get("verified") and test.get("command") and files:
+            oracles.append((index, test["command"], files))
+    original = {item["path"]: item for state in states for item in state}
+    if hasattr(executor, "attach"):
+        executor.attach(Path(workspace), lambda: list(original))
+    scores = []
+    try:
+        for index, result in enumerate(results):
+            others = [oracle for oracle in oracles if oracle[0] != index]
+            if not result.changed_files or not others:
+                scores.append((0, 0))
+                continue
+            own = {item["path"]: item for item in states[index]}
+            _write_files(workspace, states[index], "current")
+            passed = 0
+            for _, command, files in others:
+                _write_files(workspace, files, "current")
+                try:
+                    outcome = executor(command, timeout)
+                except Exception:
+                    outcome = None
+                if isinstance(outcome, dict) and outcome.get("exit_code") == 0 and not outcome.get("timed_out"):
+                    passed += 1
+                _restore_paths(workspace, [item["path"] for item in files], own, original)
+            _write_files(workspace, states[index], "before")
+            scores.append((passed, len(others)))
+    finally:
+        _write_files(workspace, list(original.values()), "before")
+        if hasattr(executor, "close"):
+            try:
+                executor.close()
+            except Exception:
+                pass
+    return scores
 
 
 def _passes_everything(result, self_review, validate, commands):
@@ -381,14 +447,22 @@ def _run_attempts(count, arguments, *, self_review, validate):
             summaries.append(_attempt_summary(number, result))
             if on_event:
                 on_event("attempt_result", summaries[-1])
-            if _passes_everything(result, self_review, validate, commands):
+            # With commands, a second attempt is always made: its regression test is the independent check
+            # of the first (see pooled_tests).
+            if _passes_everything(result, self_review, validate, commands) and (not commands or number >= 2):
                 break
             if cancel_event is not None and cancel_event.is_set():
                 break
     finally:
         if isinstance(temperature, (int, float)):
             provider.temperature = temperature
-    best = max(range(len(results)), key=lambda i: (attempt_score(results[i]), -i))
+    pooled = [(0, 0)] * len(results)
+    if commands and len([r for r in results if r.changed_files]) > 1:
+        pooled = pooled_tests(workspace, results, states, executor)
+        for summary, (passed, run) in zip(summaries, pooled):
+            summary["pooled_tests"] = {"passed": passed, "run": run}
+            summary["score"] = list(attempt_score(results[summary["attempt"] - 1], passed))
+    best = max(range(len(results)), key=lambda i: (attempt_score(results[i], pooled[i][0]), -i))
     _write_files(workspace, states[best], "current")
     chosen = results[best]
     chosen.usage = _sum_usage([r.usage for r in results])
@@ -419,13 +493,15 @@ def _run_task(workspace, goal, evidence, policy, provider, budget, model, on_eve
         candidate = (resume or {}).get("checked_candidate")
         correction_requested = (resume or {}).get("correction_requested", False)
         test_requested = (resume or {}).get("test_requested", False)
+        variant_leads = (resume or {}).get("variant_leads")
         regression = agent.registry.tools.get("verify_regression_test")
+        variants = agent.registry.tools.get("find_variants")
         save = None
         if checkpoint is not None:
             def save(snapshot):
                 checkpoint({**snapshot, "files": file_state(agent), "proposals": pipeline_proposals(agent),
                             "checked_candidate": candidate, "correction_requested": correction_requested,
-                            "test_requested": test_requested})
+                            "test_requested": test_requested, "variant_leads": variant_leads})
         if self_review and reviewer_model and reviewer_provider is None:
             from kido.configuration import build_provider, load_config
             reviewer_provider = build_provider(load_config(workspace, trust_workspace=False), reviewer_model)
@@ -434,11 +510,20 @@ def _run_task(workspace, goal, evidence, policy, provider, budget, model, on_eve
         validation = None
 
         def check_candidate(answer):
-            nonlocal candidate, validation, correction_requested, test_requested
+            nonlocal candidate, validation, correction_requested, test_requested, variant_leads
             changes = collect_changes(agent)
             hard_errors = check_test_weakening(changes) or [
                 c for c in syntax_checks(changes) if c["hard"] and not c["ok"]]
             steps_left = agent.budget["max_steps"] - agent.last_step
+            if variants is not None and changes and not hard_errors and variant_leads is None and steps_left > 4:
+                # Asked once, before the regression test, so a test can cover every instance the fix reaches.
+                try:
+                    leads = variants.find()
+                except Exception:
+                    leads = []
+                variant_leads = [f"{v['path']}:{v['line']} {v['code']} ({v['why']})" for v in leads]
+                if variant_leads:
+                    return VARIANT_REQUEST + "\n".join("- " + lead for lead in variant_leads)
             if (regression is not None and changes and not hard_errors and not test_requested and steps_left > 4
                     and not (regression.last or {}).get("verified")):
                 # Asked once: a fix without a proven test can still be submitted after this.
@@ -483,6 +568,7 @@ def _run_task(workspace, goal, evidence, policy, provider, budget, model, on_eve
         result.validation = validation
         if regression is not None and regression.last:
             result.regression_test = dict(regression.last)
+        result.variants = variant_leads or None
         if reviewer is not None and not (candidate and failed_revision):
             result.review, result.pr_description = reviewer.review, reviewer.pr_description
             if result.pr_description and result.regression_test:
