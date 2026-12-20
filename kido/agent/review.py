@@ -202,8 +202,9 @@ class SelfReviewer:
         budget = getattr(agent, "budget", {}).get("max_total_tokens")
         if not budget or not agent.model_calls:
             return None
-        per_step = agent.total_tokens() / agent.model_calls * LATE_STEP_FACTOR
-        return max(0, int((budget - agent.total_tokens()) // max(per_step, 1)))
+        used = agent.budget_tokens() if hasattr(agent, "budget_tokens") else agent.total_tokens()
+        per_step = used / agent.model_calls * LATE_STEP_FACTOR
+        return max(0, int((budget - used) // max(per_step, 1)))
 
     def _ask(self, messages):
         """One review call, retried once when the reply is not a complete JSON object."""
