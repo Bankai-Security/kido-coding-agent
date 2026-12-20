@@ -100,7 +100,7 @@ class CheckBuildTool(BaseTool):
                 results.append({"check": label, "status": "unavailable", "reason": error})
                 continue
             if after["exit_code"] == 0 and not after.get("timed_out"):
-                results.append({"check": label, "status": "ok"})
+                results.append({"check": label, "command": command, "status": "ok"})
                 continue
             with original_files(self.workspace, changed):
                 before, error = run_once(self.executor, command, BUILD_TIMEOUT)
@@ -121,7 +121,8 @@ class CheckBuildTool(BaseTool):
             results.append(item)
         status = ("broken" if any(r["status"] == "broken" for r in results) else
                   "ok" if all(r["status"] == "ok" for r in results) else "unavailable")
-        self.last = {"status": status, "checks": [r["check"] for r in results]}
+        self.last = {"status": status, "checks": [r["check"] for r in results],
+                     "passed_commands": [r["command"] for r in results if r["status"] == "ok"]}
         response = {"status": status, "results": results}
         if status == "broken":
             response["note"] = "Your change breaks the build: fix these errors (types, imports, signatures)."

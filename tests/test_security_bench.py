@@ -331,9 +331,15 @@ class CompilerTransportTests(unittest.TestCase):
             payload = Path(tmp) / "task.json"
             payload.write_text('{"task": {}, "validate": true}')
             output = io.StringIO()
-            with patch.object(worker, "solve", solve), patch.object(worker, "workspace_diff", return_value="diff"), \
-                    patch.object(worker.select, "select", return_value=([], [], [])), contextlib.redirect_stdout(output):
-                self.assertEqual(worker.main([str(payload), tmp, "1"]), 0)
+            import os
+            read_end, write_end = os.pipe()  # open and silent: the host never answers
+            silent = os.fdopen(read_end, "r")
+            try:
+                with patch.object(worker, "solve", solve), patch.object(worker, "workspace_diff", return_value="diff"), \
+                        patch.object(worker.sys, "stdin", silent), contextlib.redirect_stdout(output):
+                    self.assertEqual(worker.main([str(payload), tmp, "1"]), 0)
+            finally:
+                os.close(write_end)
             self.assertIn(worker.RESULT_MARKER, output.getvalue())
 
     def test_worker_frames_split_across_reads(self):
@@ -345,13 +351,13 @@ class CompilerTransportTests(unittest.TestCase):
         backend.agent_timeout = 600
         sandbox = Mock()
         process = sandbox.exec.return_value
-        process.stdout = ['KIDO_VAL', 'IDATE "first\\nsecond"\nKIDO_SECURITY_', 'RESULT {}\n']
+        process.stdout = ['KIDO_VAL', 'IDATE {"id": 7, "patch": "first\\nsecond"}\nKIDO_SECURITY_', 'RESULT {}\n']
         process.stderr = io.StringIO("progress")
         process.wait.return_value = 0
         validate = Mock(return_value={"status": "passed"})
         code, result, errors = backend._worker_with_validation(sandbox, validate)
         validate.assert_called_once_with("first\nsecond")
-        process.stdin.write.assert_called_once_with(b'{"status": "passed"}\n')
+        process.stdin.write.assert_called_once_with(b'{"id": 7, "reply": {"status": "passed"}}\n')
         self.assertEqual((code, result, errors), (0, "KIDO_SECURITY_RESULT {}", "progress"))
 
 

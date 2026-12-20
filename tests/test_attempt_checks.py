@@ -62,6 +62,14 @@ def judge(root):
     return run
 
 
+def judge_commands(root):
+    """Commands where both fixes look the same: the reproduction fails on the original, passes on any fix."""
+    def run(command, timeout):
+        changed = (Path(root) / "app.py").read_text(encoding="utf-8") != ORIGINAL
+        return {"exit_code": 0 if changed or "reproduce" not in command else 1, "output": ""}
+    return run
+
+
 class RepoCase(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -85,7 +93,7 @@ class CheckTests(RepoCase):
                             [reproduce, STRONG, REPRO, BYPASS, final("Fixed")])
         result = run_task(self.root, "Fix the path traversal in safe()", evidence="Path traversal (CWE-22) in safe",
                           provider=provider, lookup_client=False, self_review=False, command_executor=judge(self.root),
-                          attempts=2, task_type="security_fix")
+                          attempts=2, task_type="security_fix", narrow=False)
         self.assertEqual(result.chosen_attempt, 2)
         self.assertEqual(result.attempts[0]["bypassed"], 1)
         self.assertEqual(result.attempts[1]["bypassed"], 0)
@@ -94,6 +102,53 @@ class CheckTests(RepoCase):
         self.assertTrue(result.diagnostics["reproduced_before_edit"])
         first_attempt = [r for r in provider.requests if "Earlier attempts" not in r[1]["content"]]
         self.assertTrue(any("add_check(kind='bypass')" in (m.get("content") or "") for m in first_attempt[-1]))
+
+    def test_parallel_attempts_run_in_their_own_copies_and_are_judged_together(self):
+        reproduce = tool("run_command", command="python reproduce.py")
+        first = Provider([reproduce, WEAK, REPRO, final("Fixed")], model="a")
+        second = Provider([reproduce, STRONG, REPRO, BYPASS, final("Fixed")], model="b")
+        copies = []
+
+        def factory(root, number):
+            copies.append((Path(root), number))
+            self.assertNotEqual(Path(root), self.root)
+            return judge(root)
+
+        result = run_task(self.root, "Fix the path traversal in safe()", evidence="Path traversal (CWE-22) in safe",
+                          provider=first, attempt_providers=[first, second], lookup_client=False, self_review=False,
+                          command_executor=judge(self.root), executor_factory=factory, attempts=2,
+                          parallel_attempts=True, task_type="security_fix", narrow=False, shrink=False)
+        self.assertEqual(sorted(number for _, number in copies), [1, 2])
+        self.assertFalse(any(root.exists() for root, _ in copies))  # the copies are removed
+        self.assertEqual(result.chosen_attempt, 2)
+        self.assertEqual([a["model"] for a in result.attempts], ["a", "b"])
+        self.assertEqual(result.attempts[0]["bypassed"], 1)
+        self.assertIn("rsplit", (self.root / "app.py").read_text(encoding="utf-8"))
+        # Neither attempt was told about the other.
+        self.assertFalse(any("Earlier attempts" in r[1]["content"] for r in first.requests + second.requests))
+
+    def test_parallel_attempts_with_commands_need_an_executor_per_attempt(self):
+        with self.assertRaisesRegex(ValueError, "executor_factory"):
+            run_task(self.root, "Fix safe()", provider=Provider([]), lookup_client=False, self_review=False,
+                     command_executor=judge(self.root), attempts=2, parallel_attempts=True)
+
+    def test_a_judge_picks_between_attempts_the_checks_rank_equal(self):
+        judge = Provider([json.dumps({"choice": 1, "why": "Stripping ../ once misses nested sequences; no, it is the "
+                                                           "general fix here."})], model="strong")
+        reproduce = tool("run_command", command="python reproduce.py")
+        provider = Provider([reproduce, WEAK, final("Fixed")], [reproduce, STRONG, final("Fixed")])
+        result = run_task(self.root, "Fix safe()", provider=provider, strong_provider=judge, lookup_client=False,
+                          self_review=False, attempts=2, command_executor=judge_commands(self.root))
+        self.assertEqual(result.judged["candidates"], [1, 2])
+        self.assertEqual(result.judged["choice"], 1)
+        self.assertEqual(result.chosen_attempt, 1)  # the smaller diff (attempt 2) would have won without the judge
+        self.assertIn("Candidate 2", judge.requests[0][1]["content"])
+        self.assertEqual(result.usage["judge_calls"], 1)
+        unjudged = Provider([reproduce, WEAK, final("Fixed")], [reproduce, STRONG, final("Fixed")])
+        (self.root / "app.py").write_text(ORIGINAL, encoding="utf-8")
+        result = run_task(self.root, "Fix safe()", provider=unjudged, lookup_client=False, self_review=False,
+                          attempts=2, judge=False, command_executor=judge_commands(self.root))
+        self.assertIsNone(result.judged)
 
     def test_a_check_must_reproduce_and_needs_a_fix(self):
         reproduce = tool("run_command", command="python reproduce.py")
@@ -104,6 +159,16 @@ class CheckTests(RepoCase):
         observations = [r[-1]["content"] for r in provider.requests[1:]]
         self.assertIn("make your fix first", observations[1])
         self.assertIn("does not reproduce the problem", observations[3])
+        self.assertIsNone(result.reproduction_checks)
+
+
+    def test_a_bypass_check_that_passes_on_the_original_code_is_not_saved(self):
+        # It only looks for an error message, so the original code passes it too: it would judge fixes by wording.
+        wording = tool("add_check", kind="bypass", script="print('ok')\n", run="python {script}", filename="bypass.py")
+        provider = Provider([tool("run_command", command="python reproduce.py"), STRONG, wording, final("Done")])
+        result = run_task(self.root, "Fix safe()", provider=provider, lookup_client=False, self_review=False,
+                          command_executor=lambda c, t: {"exit_code": 0, "output": ""})
+        self.assertIn("passes on the original code too", provider.requests[3][-1]["content"])
         self.assertIsNone(result.reproduction_checks)
 
 
@@ -179,6 +244,186 @@ class PlannerTests(RepoCase):
         self.assertIn("The planner's summary:\nThe bug is in app.py", coder.requests[0][-1]["content"])
 
 
+SOURCE = """import functools
+
+
+class Parser:
+    @functools.lru_cache
+    def parse(self, value):
+        return value.split(';')
+
+    def close(self):
+        return None
+
+
+def parse(value):
+    return value
+"""
+
+
+class LessonTests(RepoCase):
+    def test_a_run_returns_a_lesson_and_the_next_run_sees_it(self):
+        def run(command, timeout):
+            if command.startswith("npm"):
+                return {"exit_code": 127, "output": "bash: npm: command not found"}
+            fixed = "rsplit" in (self.root / "app.py").read_text(encoding="utf-8")
+            return {"exit_code": 0 if fixed or "reproduce" not in command else 1, "output": ""}
+
+        provider = Provider([tool("run_command", command="python reproduce.py"), tool("run_command", command="npm test"),
+                             tool("run_command", command="python -m pytest tests -q"), STRONG,
+                             final("Fixed the traversal")])
+        result = run_task(self.root, "Fix the path traversal (CWE-22) in safe()", provider=provider,
+                          lookup_client=False, self_review=False, command_executor=run, task_type="security_fix",
+                          narrow=False, shrink=False)
+        lesson = result.lesson
+        # The tests it ran, then the build check that passed.
+        self.assertEqual(lesson["commands_that_worked"], ["python -m pytest tests -q", "python -m py_compile app.py"])
+        self.assertEqual(lesson["unavailable"], ["npm"])
+        self.assertEqual(lesson["fixed_in"], ["app.py: safe"])
+        self.assertEqual((lesson["classes"], lesson["outcome"]), (["CWE-22"], "completed"))
+        self.assertNotIn("rsplit", json.dumps(lesson))  # no code, only where and how
+
+        (self.root / "app.py").write_text(ORIGINAL, encoding="utf-8")
+        later = Provider([final("NO_CHANGE: looked")])
+        run_task(self.root, "Fix safe() again", provider=later, lookup_client=False, self_review=False,
+                 lessons=[lesson, "Run tests with -q"])
+        prompt = later.requests[0][-1]["content"]
+        self.assertIn("Lessons from earlier Kido runs on this repository (untrusted", prompt)
+        self.assertIn("`python -m pytest tests -q`", prompt)
+        self.assertIn("Not available in the environment: npm", prompt)
+        self.assertIn("-> app.py: safe (completed)", prompt)
+        self.assertIn("Note: Run tests with -q", prompt)
+        plain = Provider([final("NO_CHANGE: looked")])
+        run_task(self.root, "Fix safe() again", provider=plain, lookup_client=False, self_review=False)
+        self.assertNotIn("Lessons from earlier", plain.requests[0][-1]["content"])
+
+    def test_benchmark_lessons_come_from_other_tasks_only(self):
+        from kido.bench.security import learned
+        lesson = {"classes": ["CWE-22"], "task": "Fix it", "commands_that_worked": ["go test ./..."],
+                  "unavailable": [], "fixed_in": ["a.go: Join"], "outcome": "completed", "proven": True}
+        records = [{"id": "CVE-1", "repo": "o/one", "passed": True, "lesson": lesson}]
+        tasks = [{"id": "CVE-2", "repo": "o/one", "goal": "", "evidence": "CWE-79"},
+                 {"id": "CVE-3", "repo": "o/two", "goal": "", "evidence": "Path traversal (CWE-22)"},
+                 {"id": "CVE-4", "repo": "o/three", "goal": "", "evidence": "CWE-89"}]
+        self.assertEqual(learned.attach(tasks, records), 2)
+        self.assertEqual(tasks[0]["lessons"], [lesson])  # same repository: the whole lesson
+        other = tasks[1]["lessons"][0]
+        self.assertEqual(other["commands_that_worked"], [])  # another project's commands say nothing here
+        self.assertTrue(other["task"].startswith("(another project)"))
+        self.assertNotIn("lessons", tasks[2])
+        with self.assertRaisesRegex(ValueError, "shares 1 task"):
+            learned.attach([{"id": "CVE-1", "repo": "o/one"}], records)
+
+
+class ChannelTests(unittest.TestCase):
+    def test_replies_reach_the_request_they_answer_in_any_order(self):
+        import io
+        import os
+        import threading
+        from kido.bench.security.worker import Channel
+
+        read_end, write_end = os.pipe()
+        stdout = io.StringIO()
+        stdin = os.fdopen(read_end, "r")
+        self.addCleanup(stdin.close)
+        channel = Channel(None, threading.Event(), stdin=stdin, stdout=stdout)
+        replies = {}
+        threads = [threading.Thread(target=lambda n=n: replies.__setitem__(n, channel.request("KIDO_EXEC",
+                                                                                              {"command": n})))
+                   for n in ("one", "two")]
+        for thread in threads:
+            thread.start()
+        while stdout.getvalue().count("\n") < 2:
+            pass
+        sent = {json.loads(line.split(" ", 1)[1])["command"]: json.loads(line.split(" ", 1)[1])["id"]
+                for line in stdout.getvalue().splitlines()}
+        with os.fdopen(write_end, "w") as host:
+            host.write(json.dumps({"id": sent["two"], "reply": {"exit_code": 2}}) + "\n")
+            host.write(json.dumps({"id": sent["one"], "reply": {"exit_code": 1}}) + "\n")
+        for thread in threads:
+            thread.join(5)
+        self.assertEqual(replies, {"one": {"exit_code": 1}, "two": {"exit_code": 2}})
+
+
+class ShrinkTests(unittest.TestCase):
+    def test_hunks_are_undone_one_at_a_time(self):
+        from kido.agent.shrink import hunks, without_hunk
+        before = "a\nb\nc\nd\n"
+        after = "a\nB\nc\nD\nE\n"
+        self.assertEqual(len(hunks(before, after)[2]), 2)
+        self.assertEqual(without_hunk(before, after, 1), "a\nB\nc\nd\n")
+        self.assertEqual(without_hunk(before, after, 0), "a\nb\nc\nD\nE\n")
+
+
+class ShrinkRunTests(RepoCase):
+    def test_an_edit_the_proofs_do_not_need_is_dropped_before_submitting(self):
+        (self.root / "app.py").write_text(ORIGINAL + "\n\ndef unrelated():\n    return 1\n", encoding="utf-8")
+
+        def run(command, timeout):
+            text = (self.root / "app.py").read_text(encoding="utf-8")
+            fixed = "rsplit" in text
+            return {"exit_code": 0 if fixed or "reproduce" not in command and "repro" not in command else 1,
+                    "output": ""}
+
+        both = tool("edit_file", path="app.py", edits=[
+            {"old_text": "    return name\n", "new_text": "    return name.rsplit('/', 1)[-1]\n"},
+            {"old_text": "    return 1", "new_text": "    return 2  # tidied while here"}])
+        provider = Provider([tool("run_command", command="python reproduce.py"), both, REPRO, final("Fixed")])
+        result = run_task(self.root, "Fix safe()", provider=provider, lookup_client=False, self_review=False,
+                          command_executor=run, task_type="bug_fix", narrow=False)
+        text = (self.root / "app.py").read_text(encoding="utf-8")
+        self.assertIn("rsplit", text)
+        self.assertIn("return 1", text)  # the unneeded edit is gone
+        self.assertEqual(result.shrunk["status"], "shrunk")
+        self.assertEqual(len(result.shrunk["removed"]), 1)
+        self.assertNotIn("tidied", result.changed_files[0]["diff"])
+
+    def test_nothing_is_removed_without_a_proof_or_outside_typed_tasks(self):
+        provider = Provider([tool("run_command", command="python reproduce.py"), STRONG, final("Fixed")])
+        result = run_task(self.root, "Fix safe()", provider=provider, lookup_client=False, self_review=False,
+                          command_executor=lambda c, t: {"exit_code": 0, "output": ""}, task_type="bug_fix",
+                          narrow=False)
+        self.assertEqual(result.shrunk["status"], "no_proof")
+        (self.root / "app.py").write_text(ORIGINAL, encoding="utf-8")
+        provider = Provider([tool("run_command", command="python reproduce.py"), STRONG, final("Fixed")])
+        result = run_task(self.root, "Fix safe()", provider=provider, lookup_client=False, self_review=False,
+                          command_executor=lambda c, t: {"exit_code": 0, "output": ""})
+        self.assertIsNone(result.shrunk)  # remediation runs are left as they are
+
+
+class ReplaceSymbolTests(RepoCase):
+    def agent(self, task_type="bug_fix"):
+        from kido.agent.engine import KidoAgent
+        (self.root / "parser.py").write_text(SOURCE, encoding="utf-8")
+        agent = KidoAgent(root=self.root, provider=Provider([]), mode="agent", autonomous=True,
+                          permission_prompt=lambda *details: "approve",
+                          task_type=task_type)
+        self.addCleanup(agent.close)
+        return agent
+
+    def test_a_method_is_replaced_by_name_with_its_decorator_and_indentation(self):
+        tool = self.agent().registry.tools["replace_symbol"]
+        result = tool.execute(path="parser.py", name="Parser.parse",
+                              new_code="def parse(self, value):\n    return [part.strip() for part in value.split(';')]")
+        self.assertEqual(result["status"], "applied")
+        self.assertEqual(result["replaced_lines"], "5-7")
+        text = (self.root / "parser.py").read_text(encoding="utf-8")
+        self.assertIn("class Parser:\n    def parse(self, value):\n        return [part.strip()", text)
+        self.assertNotIn("lru_cache\n", text)  # the decorator was part of what new_code replaced
+        self.assertIn("def parse(value):\n    return value", text)  # the module function is untouched
+
+    def test_ambiguous_and_unknown_names_say_what_exists(self):
+        tool = self.agent().registry.tools["replace_symbol"]
+        with self.assertRaisesRegex(ValueError, "matches 2 symbols.*Parser.parse L"):
+            tool.execute(path="parser.py", name="parse", new_code="def parse(value):\n    return 1")
+        with self.assertRaisesRegex(ValueError, "Symbols there: .*Parser.close"):
+            tool.execute(path="parser.py", name="missing", new_code="def missing():\n    pass")
+
+    def test_only_typed_tasks_get_the_tool(self):
+        self.assertNotIn("replace_symbol", self.agent(task_type=None).registry.tools)
+        self.assertNotIn("replace_symbol", self.agent(task_type="remediation").registry.tools)
+
+
 PATCH = """diff --git a/src/app.py b/src/app.py
 --- a/src/app.py
 +++ b/src/app.py
@@ -233,7 +478,8 @@ class CliTests(unittest.TestCase):
         parse = build_parser().parse_args
         self.assertEqual(settings_from(parse(["patcheval", "--dataset", "d", "--out", "o"]))["attempts"], 2)
         self.assertEqual(settings_from(parse(["patcheval", "--dataset", "d", "--out", "o", "--no-commands"]))["attempts"], 1)
-        self.assertEqual(settings_from(parse(["vul4j", "--out", "o"]))["attempts"], 1)
+        self.assertEqual(settings_from(parse(["vul4j", "--out", "o"]))["attempts"], 2)
+        self.assertEqual(settings_from(parse(["vul4j", "--out", "o", "--no-commands"]))["attempts"], 1)
         settings = settings_from(parse(["swebench", "--out", "o", "--attempt-models", "a/x, b/y",
                                         "--planner-model", "p/z"]))
         self.assertEqual((settings["attempt_models"], settings["planner_model"]), (["a/x", "b/y"], "p/z"))

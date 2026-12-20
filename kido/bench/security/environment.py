@@ -15,10 +15,11 @@ import hashlib
 import io
 import shlex
 import tarfile
+import threading
 import time
 from pathlib import PurePosixPath
 
-from kido.bench.security import patcheval, swe
+from kido.bench.security import patcheval, swe, vul4j
 from kido.tools.commands import command_script, truncate  # noqa: F401  (re-exported for tests)
 
 # Long enough for the model to think through several steps without running anything. If the container
@@ -28,6 +29,7 @@ SETUP_TIMEOUT = 300
 # Bash that readies a task container for commands and prints the work directory, and what every command
 # runs after (SWE-bench images keep the project's Python in a conda environment).
 SETUP = {patcheval.NAME: (patcheval.environment_script, ""),
+         vul4j.NAME: (vul4j.environment_script, ""),
          swe.NAME: (swe.environment_script,
                     "source /opt/miniconda3/etc/profile.d/conda.sh >/dev/null 2>&1 && conda activate testbed "
                     ">/dev/null 2>&1; ")}
@@ -58,13 +60,24 @@ def sync_archive(files):
 
 
 class TaskEnvironment:
-    """One task's command container (PatchEval, SWE-bench). ``run(request)`` is the host side of ``KIDO_EXEC``."""
+    """One task's command container (PatchEval, SWE-bench, Vul4J). ``run(request)`` is the host side of
+    ``KIDO_EXEC``.
 
-    def __init__(self, backend, task, costs, cpu=1.0, memory=2048, lifetime=3600):
+    PatchEval and SWE-bench images hold the project. A Vul4J task's project comes from ``source`` (the prepared
+    tarball): it runs in the JDK and build-tool image the project declares, with the dependencies resolved
+    beforehand in a container that may reach only the package repositories (see ``vul4j.dependencies_script``).
+    """
+
+    def __init__(self, backend, task, costs, cpu=1.0, memory=2048, lifetime=3600, source=None):
         if task.get("benchmark") not in SETUP:
             raise ValueError(f"run_command environments exist for {', '.join(sorted(SETUP))} tasks only")
+        if task["benchmark"] == vul4j.NAME and source is None:
+            raise ValueError("a Vul4J command environment needs the prepared project")
         self.setup, self.prefix = SETUP[task["benchmark"]]
         self.backend, self.task, self.costs = backend, task, costs
+        self.source = source
+        self.java = vul4j.java_environment(source) if task["benchmark"] == vul4j.NAME else None
+        self.dependencies = None  # the Vul4J dependency cache, resolved once per task
         self.cpu, self.memory, self.lifetime = cpu, memory, lifetime
         self.sandbox = None
         self.workdir = None
@@ -73,11 +86,29 @@ class TaskEnvironment:
         self.restarts = 0
         self.commands = 0
 
+    def _resolve_dependencies(self):
+        """Vul4J: the dependency cache as a tar (empty when nothing resolved), from one networked build."""
+        from kido.bench.security.runner import sandbox_cost
+
+        names = {name.removeprefix("./") for name in _names(self.source)}
+        step = self.backend.execute(self.java["image"], vul4j.dependencies_script(self.java, names),
+                                    files={"/tmp/project.tgz": self.source}, binary=True, cpu=2, memory=4096,
+                                    timeout=2400, domains=vul4j.REPOSITORY_DOMAINS)
+        self.costs.append(sandbox_cost(step["seconds"], 2, 4096))
+        return step["stdout"] if step["code"] == 0 and step["stdout"] else b""
+
     def _start(self):
-        self.sandbox = self.backend._sandbox(self.backend.image(self.task["image"]), self.cpu, self.memory,
+        image = self.java["image"] if self.java else self.task["image"]
+        if self.java and self.dependencies is None:
+            self.dependencies = self._resolve_dependencies()
+        self.sandbox = self.backend._sandbox(self.backend.image(image), self.cpu, self.memory,
                                              self.lifetime, network=False, idle_timeout=IDLE_TIMEOUT)
         self.started = time.monotonic()
         self.synced = {}
+        if self.java:
+            self.backend._write(self.sandbox, "/tmp/project.tgz", self.source)
+            if self.dependencies:
+                self.backend._write(self.sandbox, "/tmp/dependencies.tgz", self.dependencies)
         code, stdout, stderr = self.backend._run(self.sandbox, self.setup(self.task),
                                                  timeout=SETUP_TIMEOUT)
         lines = (stdout or "").strip().splitlines()
@@ -156,6 +187,56 @@ class TaskEnvironment:
     def close(self):
         self._stop()
         self.started = None
+
+
+class EnvironmentPool:
+    """One TaskEnvironment per attempt, chosen by the request's ``env`` (0 when absent: the only one, or the one
+    the final cross-checks run in). Parallel attempts each get their own container, so one attempt's edits and
+    files under /tmp never reach another's commands. A Vul4J dependency cache is resolved once and shared."""
+
+    def __init__(self, backend, task, costs, **options):
+        self.backend, self.task, self.costs, self.options = backend, task, costs, options
+        self.environments = {}
+        self.lock = threading.Lock()
+        self.first = TaskEnvironment(backend, task, costs, **options)  # validates the task now
+        self.environments[0] = self.first
+        self.dependency_lock = threading.Lock()
+
+    def _get(self, key):
+        with self.lock:
+            if key not in self.environments:
+                environment = TaskEnvironment(self.backend, self.task, self.costs, **self.options)
+                self.environments[key] = environment
+            return self.environments[key]
+
+    def run(self, request):
+        key = request.get("env") or 0
+        if not isinstance(key, int) or not 0 <= key <= 16:
+            return {"error": f"unknown command environment {key!r}"}
+        environment = self._get(key)
+        if environment.java and environment.dependencies is None:
+            with self.dependency_lock:  # one dependency build per task, whichever attempt asks first
+                if self.first.dependencies is None:
+                    self.first.dependencies = self.first._resolve_dependencies()
+                environment.dependencies = self.first.dependencies
+        return environment.run({k: v for k, v in request.items() if k != "env"})
+
+    @property
+    def commands(self):
+        return sum(e.commands for e in self.environments.values())
+
+    @property
+    def restarts(self):
+        return sum(e.restarts for e in self.environments.values())
+
+    def close(self):
+        for environment in list(self.environments.values()):
+            environment.close()
+
+
+def _names(tarball):
+    with tarfile.open(fileobj=io.BytesIO(tarball), mode="r:gz") as archive:
+        return [entry.name for entry in archive if entry.isfile()]
 
 
 def _digest(content):

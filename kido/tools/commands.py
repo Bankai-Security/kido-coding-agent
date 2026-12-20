@@ -82,6 +82,7 @@ class RunCommandTool(BaseTool):
 
     def __init__(self, executor):
         self.executor = executor
+        self.history = []  # what ran and how it ended, for the run's lesson (kido.agent.lessons)
 
     def execute(self, command=None, timeout=None):
         if not isinstance(command, str) or not command.strip():
@@ -102,6 +103,8 @@ class RunCommandTool(BaseTool):
             return {"status": "failed", "command": command,
                     "error": str(error or "The command environment returned no result")[:2000]}
         timed_out = bool(result.get("timed_out"))
+        self.history.append({"command": command, "exit_code": result["exit_code"], "timed_out": timed_out,
+                             "output": str(result.get("output") or "")[:600]})
         status = "timed_out" if timed_out else ("ok" if result["exit_code"] == 0 else "nonzero_exit")
         response = {"status": status, "exit_code": result["exit_code"],
                     "output": str(result.get("output") or "") or "(no output)"}

@@ -221,6 +221,11 @@ def solve(task, workspace, provider=None, settings=None, on_event=None, validate
         attempt_providers = [provider if name == getattr(provider, "model", None) else
                              provider_from_env({**settings, "model": name}) for name in settings["attempt_models"]]
     executor = command_executor(workspace, command_request) if command_request else None
+    executor_factory = None
+    if command_request and settings.get("parallel_attempts"):
+        # Each parallel attempt runs its commands in its own container (``env`` picks it on the host).
+        def executor_factory(root, number):
+            return command_executor(Path(root), lambda request: command_request({**request, "env": number}))
     started = time.monotonic()
     result = run_task(workspace, task["goal"], evidence=task.get("evidence"),
                       policy=settings.get("policy", "remediation"), provider=provider,
@@ -231,7 +236,9 @@ def solve(task, workspace, provider=None, settings=None, on_event=None, validate
                       command_executor=executor, attempts=settings.get("attempts", 1),
                       strong_provider=strong_provider, cancel_event=deadline_event,
                       task_type=task.get("task_type"), attempt_providers=attempt_providers,
-                      planner_provider=planner_provider)
+                      planner_provider=planner_provider,
+                      parallel_attempts=bool(settings.get("parallel_attempts")) and settings.get("attempts", 1) > 1,
+                      executor_factory=executor_factory, lessons=task.get("lessons"))
     if (deadline_event is not None and result.status == "cancelled"
             and (deadline_event.is_set() or time.monotonic() >= (settings.get("_worker_deadline") or float("inf")))):
         result.status = "budget_exhausted"
@@ -240,7 +247,9 @@ def solve(task, workspace, provider=None, settings=None, on_event=None, validate
     diff = workspace_diff(workspace)
     unfinished = result.status in UNFINISHED_STATUSES and settings.get("submit_unfinished", True)
     submitted = bool(diff) and (settings.get("submit_any_diff") or result.status in SUBMIT_STATUSES or unfinished)
-    return {"id": task["id"], "status": result.status, "summary": (result.summary or "")[:4000],
+    return {"id": task["id"], "repo": task.get("repo"), "lesson": result.lesson,
+            "lessons_given": len(task.get("lessons") or []),
+            "status": result.status, "summary": (result.summary or "")[:4000],
             "steps": result.steps, "usage": result.usage, "agent_seconds": seconds, "validation": result.validation,
             "reviewer_model": settings.get("reviewer_model") or getattr(provider, "model", None),
             "review": (result.review or {}).get("verdict"),
@@ -250,7 +259,7 @@ def solve(task, workspace, provider=None, settings=None, on_event=None, validate
                            if result.escalation else None),
             "changed_paths": [c["path"] for c in result.changed_files],
             "regression_test": result.regression_test, "test_comparison": result.test_comparison,
-            "attempts": result.attempts, "chosen_attempt": result.chosen_attempt, "variants": result.variants,
+            "attempts": result.attempts, "chosen_attempt": result.chosen_attempt, "judged": result.judged, "shrunk": result.shrunk, "variants": result.variants,
             "reproduction_checks": [{k: c.get(k) for k in ("kind", "exit_with_fix", "exit_without_fix")}
                                     for c in result.reproduction_checks or []],
             "build_check": result.build_check, "diagnostics": result.diagnostics,

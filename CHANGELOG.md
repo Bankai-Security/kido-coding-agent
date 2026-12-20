@@ -1,6 +1,22 @@
 # Changelog
 
 ## Unreleased
+- Parallel attempts: `run_task(parallel_attempts=True, executor_factory=...)` runs attempts at once, each in a copy
+  of the workspace with its own command environment; on by default in the benchmarks (`--no-parallel-attempts`).
+  The benchmark worker's channel now matches replies to requests by id, and each attempt gets its own container.
+- Lessons: `result.lesson` records the commands that worked, missing tools, where the fix went and how the run
+  ended; `run_task(lessons=[...])` gives them to later runs on the same repository. Kido stores nothing itself.
+  Benchmarks: `--lessons-from DIR`, refused when that run shares a task with this one.
+- Bypass checks are saved only if they fail on the original code, like reproductions, so they test what the
+  attack achieves and not one fix's error message.
+- Vul4J gets commands (and so two attempts, reproduction, regression tests and the build check): dependencies
+  are resolved in a container limited to the package repositories, and the command container runs offline.
+- Typed tasks: one model call narrows the ranked suspects to the places that most likely change, added to the
+  brief as leads (`narrow=False` to skip); `replace_symbol` rewrites a function, method or class by name.
+- Attempts the checks rank equal are compared by one judge call, the strong model when set (`result.judged`,
+  `judge=False` to skip).
+- Typed tasks with commands drop the hunks their verified proofs do not need before submitting
+  (`result.shrunk`, `shrink=False` to skip).
 - `add_check`: reproduction scripts (fail without the fix, pass with it) and, for `security_fix`, bypass checks
   that try variants of the attack. With several attempts and commands, each attempt is asked for them, and every
   attempt's checks run against every other's fix; a fix another attempt's bypass check gets through ranks last.

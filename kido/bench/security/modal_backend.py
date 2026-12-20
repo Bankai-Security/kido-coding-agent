@@ -13,6 +13,7 @@ import io
 import json
 import re
 import shlex
+import sys
 import tarfile
 import tempfile
 import threading
@@ -173,9 +174,12 @@ class ModalBackend:
             stderr = stderr.decode("utf-8", "replace")
         return process.wait(), stdout, stderr
 
-    def execute(self, image, script, files=None, binary=False, cpu=1, memory=2048, timeout=900, network=True):
+    def execute(self, image, script, files=None, binary=False, cpu=1, memory=2048, timeout=900, network=True,
+                domains=None):
+        """Run ``script`` in a fresh container. ``domains`` limits the network to those hosts."""
         started = time.monotonic()
-        sandbox = self._sandbox(self.image(image), cpu, memory, timeout, network)
+        extra = self._outbound_domains(domains) if domains else {}
+        sandbox = self._sandbox(self.image(image), cpu, memory, timeout, network, **extra)
         try:
             for path, content in (files or {}).items():
                 self._write(sandbox, path, content)
@@ -308,31 +312,47 @@ class ModalBackend:
         reader.start()
         result = []
         pending = ""
+        write_lock = threading.Lock()
+        handlers = []
+
+        def answer(kind, body):
+            # Each request is handled in its own thread: parallel attempts wait on the host at the same time.
+            number = None
+            try:
+                request = json.loads(body)
+                number = request.pop("id", None)
+                if kind == "KIDO_VALIDATE":
+                    reply = validate(request.get("patch", ""))
+                else:
+                    reply = commands(request)
+            except Exception as error:
+                reply = ({"status": "unavailable", "diagnostics": str(error)[:2000]} if kind == "KIDO_VALIDATE"
+                         else {"error": f"{type(error).__name__}: {error}"[:2000]})
+            if time.monotonic() < reply_deadline:
+                with write_lock:
+                    try:
+                        process.stdin.write((json.dumps({"id": number, "reply": reply}) + "\n").encode())
+                        process.stdin.drain()
+                    except Exception:
+                        pass
+
         try:
             for chunk in process.stdout:
                 pending += chunk
                 while "\n" in pending:
                     line, pending = pending.split("\n", 1)
-                    if line.startswith("KIDO_VALIDATE "):
-                        try:
-                            check = validate(json.loads(line[len("KIDO_VALIDATE "):]))
-                        except Exception as error:
-                            check = {"status": "unavailable", "diagnostics": str(error)[:2000]}
-                        if time.monotonic() < reply_deadline:
-                            process.stdin.write((json.dumps(check) + "\n").encode())
-                            process.stdin.drain()
-                    elif line.startswith("KIDO_EXEC ") and commands is not None:
-                        try:
-                            outcome = commands(json.loads(line[len("KIDO_EXEC "):]))
-                        except Exception as error:
-                            outcome = {"error": f"{type(error).__name__}: {error}"[:2000]}
-                        if time.monotonic() < reply_deadline:
-                            process.stdin.write((json.dumps(outcome) + "\n").encode())
-                            process.stdin.drain()
+                    kind = "KIDO_VALIDATE" if line.startswith("KIDO_VALIDATE ") else (
+                        "KIDO_EXEC" if line.startswith("KIDO_EXEC ") and commands is not None else None)
+                    if kind:
+                        handler = threading.Thread(target=answer, args=(kind, line[len(kind) + 1:]), daemon=True)
+                        handler.start()
+                        handlers.append(handler)
                     elif line.startswith(RESULT_MARKER):
                         result.append(line)
             code = process.wait()
         finally:
+            for handler in handlers:
+                handler.join(timeout=5)
             reader.join()
         return code, "\n".join(result), "".join(errors)
 
@@ -342,12 +362,21 @@ class ModalBackend:
         costs = []
         validate = None
         if task.get("benchmark") in {"patcheval", "vul4j"}:
-            validate = self._validator(task, tarball, costs)
+            check = self._validator(task, tarball, costs)
+            serial = threading.Lock()  # parallel attempts may ask at once; the validator keeps baselines
+
+            def validate(patch, deadline=None):
+                with serial:
+                    return check(patch, deadline=deadline)
         environment = None
         environment_costs = []
         if settings.get("commands"):
-            from kido.bench.security.environment import TaskEnvironment
-            environment = TaskEnvironment(self, task, environment_costs, lifetime=self.agent_timeout)
+            from kido.bench.security.environment import EnvironmentPool
+            try:
+                environment = EnvironmentPool(self, task, environment_costs, lifetime=self.agent_timeout,
+                                              source=tarball)
+            except ValueError as error:  # e.g. a Vul4J project without a Maven or Gradle build
+                print(f"[{task['id']}] no command environment: {error}", file=sys.stderr, flush=True)
         try:
             if self.local:
                 record = self.local.run_agent(task, tarball, settings, validate,
