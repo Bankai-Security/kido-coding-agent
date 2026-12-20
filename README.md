@@ -256,7 +256,7 @@ Each step resends the whole conversation, so Kido keeps that conversation small:
 | **Evidence digests** | CI logs are replaced by a structured error list and the log's tail, often a small fraction of the raw size. |
 | **Native tool calling** | Tool schemas travel in the API field rather than the prompt, and independent calls share one step. |
 | **Targeted reads and edits** | Line-range reads, filtered dependency and search queries, and multi-replacement edits mean fewer and smaller round trips. |
-| **Budgets and accounting** | Real token usage is recorded from the provider, or estimated when the provider reports none. `max_total_tokens` stops a run that reaches its cap. |
+| **Budgets and accounting** | Real token usage is recorded from the provider, or estimated when the provider reports none. `max_total_tokens` stops a run that reaches its cap; cached prompt tokens count at a tenth, as providers bill them (`usage.budget_tokens`). |
 
 ---
 
@@ -428,7 +428,7 @@ endpoint, model or API key.
 | `reasoning_effort` | none (model default) | OpenRouter reasoning effort: `max`, `xhigh`, `high`, `medium`, `low`, `minimal` or `none`. For Claude, the effort level (`low`, `medium`, `high`, `xhigh` or `max`). Not read from a workspace `.kido.toml` in headless runs |
 | `refusal_fallback` | `true` | Claude only: when a model that supports it declines a request, the API runs it on a fallback model instead |
 | `history_char_budget` | `48000` | Conversation size that triggers compaction of older tool outputs (headless default: 60000) |
-| `max_total_tokens` | `0` (no cap) | Total prompt and completion tokens per run (headless default: 400000) |
+| `max_total_tokens` | `0` (no cap) | Prompt and completion tokens per run, cache reads counted at 10% (headless default: 400000) |
 | `max_protocol_errors` | `2` | Consecutive malformed model replies before giving up (headless default: 3) |
 | `context_budget` | `6000` | Characters of retrieved code excerpts added to a request (headless default: 3000) |
 | `lookups` | `true` | Enable OSV and package-registry lookups (see [Security Model](#security-model)) |

@@ -15,6 +15,10 @@
 - Localization: stack frames resolved to repository files, and failing tests mapped to the code they
   exercise, lead the repository brief. The import-following from the benchmark's test discovery now lives
   in `kido.agent.localize`.
+- Long runs: the token cap counts cache reads at 10%, as they are billed (a run that resent its history
+  stopped at 500k tokens after 26 steps for about a cent); autonomous runs that explore for 15 steps without
+  an edit are asked to commit to a first fix; and before compaction removes old tool output, the run is asked
+  to save what it learned with `update_notes`.
 - Benchmarks: `--max-modal-cost` caps estimated Modal spend; `--control gold` works for PatchEval (the
   fix commit, or the dataset's fixed functions); `vul4j --build-from` builds the grading image on Modal from
   the Vul4J Dockerfile; removing `.git` tolerates Git's background maintenance.

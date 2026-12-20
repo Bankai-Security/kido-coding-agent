@@ -17,8 +17,8 @@ from kido.providers.base import StreamCancelled, ToolsUnsupported
 from kido.tools.buildlog import digest_evidence
 from kido import telemetry
 from kido.cost import prices_from, run_cost
-from kido.agent.context import (build_repo_brief, compact_history, estimate_tokens, format_observation,
-                                render_tool_catalog, summarize_call)
+from kido.agent.context import (NOTES_TOOL, build_repo_brief, compact_history, estimate_tokens, format_observation,
+                                messages_chars, render_tool_catalog, summarize_call)
 
 WRITE_TOOLS = {"create_file", "edit_file", "apply_patch", "delete_file", "revert_changes"}
 # Results that say a fix does not work yet.
@@ -31,6 +31,22 @@ STRONG_STEPS = 6
 RETRY_NOTE = (f"{FAILED_FIXES_BEFORE_RETRY} fixes in a row have still failed their check. Do not stack more edits "
               "on this approach: record under Tried in update_notes what it showed, call revert_changes with the "
               "hypothesis that failed, and work from a different explanation of the problem.")
+# The token cap counts a cached prompt token at this weight: providers bill cache reads at about a tenth of
+# the input price, and each step resends the whole conversation, so most of a long run's tokens are cache
+# reads. Counting them in full stopped cheap runs halfway (500k tokens for about one cent).
+CACHE_READ_WEIGHT = 0.1
+# An autonomous run that has read for this many steps without editing is asked to commit to a first fix.
+EXPLORE_STEPS = 15
+EXPLORE_NOTE = (f"You have explored for {EXPLORE_STEPS} steps without changing anything. Decide now: record in "
+                "update_notes where you think the vulnerability is and why, then make the smallest fix for it. "
+                "If a check shows it wrong, revert_changes and try the next explanation; exploring further "
+                "without a hypothesis to test rarely finds more.")
+# Share of history_char_budget at which the run is asked to save what it has learned: compaction, at the full
+# budget, elides old tool output, and without notes the model reads the same files again.
+NOTES_BEFORE_COMPACTION = 0.8
+NOTES_NOTE = ("Older tool output will soon be removed from this conversation to save room. Call update_notes "
+              "now with what you need to keep: the relevant files and line numbers, what each one does, and "
+              "your current explanation of the problem. Notes are always kept.")
 # Tools that run code: agent mode only. run_tests needs the user's approval for each run; run_command
 # exists only when the caller supplies a disposable environment to run commands in.
 EXECUTE_TOOLS = {"run_tests", "run_command", "verify_regression_test", "compare_tests"}
@@ -60,7 +76,8 @@ BUDGET_KEYS = ("max_steps", "max_history_turns", "max_observation_length", "hist
 
 
 def new_progress():
-    return {"edited": False, "checked": False, "failed_fixes": 0, "reproduce_noted": False}
+    return {"edited": False, "checked": False, "failed_fixes": 0, "reproduce_noted": False,
+            "ever_edited": False, "explore_noted": False}
 
 
 class KidoAgent:
@@ -296,16 +313,19 @@ class KidoAgent:
             self.emit(callback, "step", {"step": step})
             if self.cancel_event.is_set():
                 return outcome("cancelled", "Workflow cancelled.", step)
-            if token_budget and self.total_tokens() >= token_budget:
+            if token_budget and self.budget_tokens() >= token_budget:
                 return outcome("budget_exhausted", f"Token budget of {token_budget} reached.", step)
             if self.autonomous and self.registry.changes.journal and not state.get("finish_requested"):
-                average = self.total_tokens() / max(self.model_calls, 1)
-                if step >= max_steps - 1 or (token_budget and token_budget - self.total_tokens() < 3 * average):
+                average = self.budget_tokens() / max(self.model_calls, 1)
+                if step >= max_steps - 1 or (token_budget and token_budget - self.budget_tokens() < 3 * average):
                     messages.append({"role": "user", "content": "The run is nearly out of budget. Finish the "
                                      "current repair and submit it for the available checks now."})
                     state["finish_requested"] = True
+            for note in self._loop_notes(messages, state, step):
+                messages.append({"role": "user", "content": note})
             dropped = compact_history(messages, state["index"], self.budget["history_char_budget"])
             if dropped:
+                state["notes_requested"] = False  # the next round of compaction asks again
                 state["executed"].difference_update(dropped)
                 self.usage["compactions"] = self.usage.get("compactions", 0) + 1
                 self.emit(callback, "context_compacted", {"elided": len(dropped)})
@@ -533,7 +553,7 @@ class KidoAgent:
         if tool_name in WRITE_TOOLS:
             if status != "applied":
                 return None
-            progress["edited"] = True
+            progress["edited"] = progress["ever_edited"] = True
             if (self.autonomous and "run_command" in self.registry.tools and not progress["checked"]
                     and not progress["reproduce_noted"]):
                 progress["reproduce_noted"] = True
@@ -581,13 +601,34 @@ class KidoAgent:
     def total_tokens(self):
         return self.usage["prompt_tokens"] + self.usage["completion_tokens"]
 
+    def budget_tokens(self):
+        """Tokens counted against max_total_tokens: cache reads at CACHE_READ_WEIGHT, the rest in full."""
+        cached = self.usage.get("cache_read_tokens") or 0
+        return int(self.total_tokens() - cached * (1 - CACHE_READ_WEIGHT))
+
+    def _loop_notes(self, messages, state, step):
+        """Notes for the model before a step: commit to a fix after long exploration; save notes before
+        compaction removes what was read."""
+        notes = []
+        progress = state.setdefault("progress", new_progress())
+        if (self.autonomous and self.mode == "agent" and step > EXPLORE_STEPS and not progress.get("ever_edited")
+                and not progress.get("explore_noted") and WRITE_TOOLS & set(self.registry.tools)):
+            progress["explore_noted"] = True
+            notes.append(EXPLORE_NOTE)
+        budget = self.budget.get("history_char_budget")
+        if (self.autonomous and NOTES_TOOL in self.registry.tools and budget and not state.get("notes_requested")
+                and messages_chars(messages) > NOTES_BEFORE_COMPACTION * budget):
+            state["notes_requested"] = True
+            notes.append(NOTES_NOTE)
+        return notes
+
     def usage_report(self):
         cost = run_cost(self.usage, self.prices)
         if ((self.usage.get("separate_reviewer") or self.usage.get("mixed_models"))
                 and self.usage.get("missing_request_cost")):
             cost = {"cost_usd": None, "cost_source": None}
         report = {"model_calls": self.model_calls, "cut_off_replies": self.cut_off_replies, "retries": self.retries,
-                  **self.usage, "total_tokens": self.total_tokens(), **cost}
+                  **self.usage, "total_tokens": self.total_tokens(), "budget_tokens": self.budget_tokens(), **cost}
         if self.usage.get("cache_read_tokens") is not None and self.usage["prompt_tokens"]:
             report["cache_hit_rate"] = round(self.usage["cache_read_tokens"] / self.usage["prompt_tokens"], 3)
         return report

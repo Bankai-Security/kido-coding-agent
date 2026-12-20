@@ -45,6 +45,11 @@ def _git(workspace, *args, check=True):
                           check=check)
 
 
+# Git attributes that keep file content byte for byte: no end-of-line conversion, no clean/smudge filter,
+# no $Id$ expansion, no re-encoding. Diff drivers are left alone, so binary detection still works.
+NO_CONVERSION = "* -text !eol -filter -ident !working-tree-encoding\n"
+
+
 def init_baseline(workspace):
     """Replace any Git history in ``workspace`` with one commit of the files as they are now."""
     workspace = Path(workspace)
@@ -57,6 +62,12 @@ def init_baseline(workspace):
     _git(workspace, "config", "user.name", "kido-bench")
     _git(workspace, "config", "user.email", "kido-bench@localhost")
     _git(workspace, "config", "core.autocrlf", "false")
+    # The diff must hold the files' bytes as they are: graders apply it to the project as it is checked out.
+    # A project's .gitattributes can still convert them on add (text=auto or eol=lf turn CRLF into LF, ident
+    # and filters rewrite content), and then no hunk in a CRLF file applies. .git/info/attributes overrides
+    # .gitattributes, so every conversion is turned off here.
+    (git_dir / "info").mkdir(parents=True, exist_ok=True)
+    (git_dir / "info" / "attributes").write_text(NO_CONVERSION, encoding="utf-8")
     # -f: files the project's .gitignore lists are part of the baseline too, so an edit to one shows in the diff.
     _git(workspace, "add", "-A", "-f")
     _git(workspace, "commit", "-q", "--no-verify", "--allow-empty", "-m", "baseline")
@@ -65,7 +76,11 @@ def init_baseline(workspace):
 def workspace_diff(workspace):
     """Unified diff (a/ b/ paths) of everything changed since the baseline commit, as ``git apply`` wants it."""
     _git(workspace, "add", "-A", "-f")
-    diff = _git(workspace, "diff", "--cached", "--no-color", "--no-ext-diff", "HEAD").stdout
+    # Bytes, decoded without newline translation: text mode would turn CRLF lines into LF, and then the
+    # patch no longer matches a CRLF file.
+    done = subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "diff", "--cached",
+                           "--no-color", "--no-ext-diff", "HEAD"], cwd=workspace, capture_output=True, check=True)
+    diff = done.stdout.decode("utf-8", errors="replace")
     return diff if not diff or diff.endswith("\n") else diff + "\n"
 
 
