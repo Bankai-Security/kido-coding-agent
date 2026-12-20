@@ -91,6 +91,8 @@ class ToolRegistry:
                                        self.known_paths))
         from kido.tools.notes import UpdateNotesTool
         self.register(UpdateNotesTool())
+        from kido.tools.recall import RecallObservationTool
+        self.register(RecallObservationTool())
         self.command_executor = command_executor
         if command_executor is not None:
             # The caller chose where commands run: a disposable container, or this machine with the user's
@@ -103,6 +105,10 @@ class ToolRegistry:
             self.register(RunCommandTool(command_executor))
             self.register(VerifyRegressionTestTool(command_executor, self.changes, self.workspace))
             self.register(CompareTestsTool(command_executor, self.changes, self.workspace))
+            from kido.tools.buildcheck import CheckBuildTool
+            from kido.tools.checks import AddCheckTool
+            self.register(CheckBuildTool(command_executor, self.changes, self.workspace))
+            self.register(AddCheckTool(command_executor, self.changes, self.workspace))
         self.pipeline_proposals = None
         if policy is not None and policy.pipeline_files == "escalate":
             from kido.tools.escalation import ProposePipelineChangeTool

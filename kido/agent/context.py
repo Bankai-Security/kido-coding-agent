@@ -23,6 +23,25 @@ def estimate_tokens(text):
     return max(1, len(text) // CHARS_PER_TOKEN)
 
 
+# The history budget for a model with a known context window: this share of the window, so the system prompt,
+# the brief, the reply and the model's reasoning still fit beside it. It is capped because every step resends
+# the history: the cap keeps a 100-step run's cost and token budget in proportion even on a 1M-token model.
+HISTORY_SHARE = 0.5
+HISTORY_MIN_CHARS = 8000
+HISTORY_MAX_CHARS = 240000
+
+
+def history_budget(context_tokens, fallback):
+    """History characters for a context window of ``context_tokens``; ``fallback`` when it is unknown."""
+    try:
+        tokens = int(context_tokens or 0)
+    except (TypeError, ValueError):
+        tokens = 0
+    if tokens <= 0:
+        return fallback
+    return int(min(HISTORY_MAX_CHARS, max(HISTORY_MIN_CHARS, tokens * CHARS_PER_TOKEN * HISTORY_SHARE)))
+
+
 NOTES_TOOL = "update_notes"
 # Tools whose arguments carry file content. Once the edit is old, the file itself holds the result.
 SHRINK_TOOLS = {"create_file", "edit_file", "apply_patch", "propose_pipeline_change"}
@@ -107,7 +126,7 @@ def format_observation(result, limit):
 COMPACT_TO = 0.6
 
 
-def compact_history(messages, observation_index, budget, keep_recent=3, target=COMPACT_TO):
+def compact_history(messages, observation_index, budget, keep_recent=3, target=COMPACT_TO, store=None):
     """Elide older tool observations, oldest first, once the conversation exceeds ``budget`` chars.
 
     Rewriting an earlier message ends the provider's prompt cache at that message (and Claude's thinking
@@ -117,7 +136,9 @@ def compact_history(messages, observation_index, budget, keep_recent=3, target=C
     elided observation lose their file content in the same pass (the file itself holds the result).
 
     ``observation_index`` maps message positions to ``(tool, signature, summary)``. Returns the signatures
-    whose output was dropped, so the caller can allow those tool calls again.
+    whose output was dropped, so the caller can allow those tool calls again. With ``store`` (a dict), each
+    elided observation is kept there under its message position, and the note names that id, so the model can
+    bring it back with recall_observation instead of running the tool again.
     """
     total = messages_chars(messages)
     if total <= budget:
@@ -142,8 +163,14 @@ def compact_history(messages, observation_index, budget, keep_recent=3, target=C
         if content.startswith(ELIDED_PREFIX):
             continue
         tool, signature, summary = observation_index[position]
-        text = (f"{ELIDED_PREFIX}: earlier notes, replaced by a later update_notes call." if tool == NOTES_TOOL else
-                f"{ELIDED_PREFIX}: {summary} ({len(content)} chars). Call the tool again if you still need it.")
+        if tool == NOTES_TOOL:
+            text = f"{ELIDED_PREFIX}: earlier notes, replaced by a later update_notes call."
+        elif store is not None:
+            store[position] = content
+            text = (f"{ELIDED_PREFIX}: {summary} ({len(content)} chars). recall_observation(id={position}) shows it "
+                    "as it was; calling the tool again gives a fresh result.")
+        else:
+            text = f"{ELIDED_PREFIX}: {summary} ({len(content)} chars). Call the tool again if you still need it."
         before = size(messages[position])
         messages[position] = {**messages[position], "content": text}
         total -= before - size(messages[position])
@@ -250,8 +277,33 @@ def _relevant_terms(*texts):
     return terms
 
 
-def source_locations(index, evidence):
-    """Rank indexed declarations by the identifiers and words in the reported problem."""
+SOURCE_SUFFIXES = (".go", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".py", ".java", ".kt", ".scala", ".rb",
+                   ".php", ".cs", ".rs", ".c", ".cc", ".cpp", ".h", ".hpp", ".swift", ".vue", ".svelte")
+# Sink lines kept per file: enough to show the dangerous operations, few enough not to crowd out the rest.
+SINK_LINES_PER_FILE = 3
+
+
+def enclosing_symbol(index, path, line):
+    """``name L<start>-<end>`` of the innermost function, method or class around ``path:line``, or ''."""
+    try:
+        rows = index.db.execute("SELECT name,kind,start,end,parent FROM symbols WHERE path=? AND start<=? "
+                                "ORDER BY start DESC", (path, line)).fetchall()
+    except Exception:
+        return ""
+    for name, kind, first, last, parent in rows:
+        if last and last >= line or (not last or last == first) and kind != "class":
+            label = f"{parent}.{name}" if parent and parent != name else name
+            return f"{label} L{first}" + (f"-{last}" if last and last > first else "")
+    return ""
+
+
+def rank_locations(index, evidence, sink_patterns=(), limit=6):
+    """Indexed code ranked by the reported problem: ``[(path, line, detail)]``, best first.
+
+    Signals, combined per line: declarations whose names match words or identifiers in the text, lines in the
+    files search ranks highest that contain those words, places that use the named declarations (the
+    analyzer's references), and, for a vulnerability class (``sink_patterns``: ``[(title, regex)]``), lines in
+    those files that perform the operation the class abuses. A line with several signals ranks higher."""
     words = set(re.findall(r"[A-Za-z_][A-Za-z_0-9]{2,}", str(evidence or "").lower()))
     words -= set("the and with from this that which when test tests security vulnerability failing "
                  "affected allows attacker function method class version before after".split())
@@ -274,6 +326,7 @@ def source_locations(index, evidence):
         if kind not in signals or score > signals[kind][0]:
             signals[kind] = (score, label, reason)
 
+    declared = {}
     for path, name, line in index.db.execute("SELECT path,name,start FROM symbols ORDER BY path,start,name"):
         parts = re.findall(r"[A-Z]+(?=[A-Z][a-z]|$)|[A-Z]?[a-z]+|[0-9]+", name)
         hits = words.intersection(part.lower() for part in parts)
@@ -282,18 +335,28 @@ def source_locations(index, evidence):
             score = 2 * len(hits) + 5 * exact
             add(path, line, "declaration", score, name, name if exact else ", ".join(sorted(hits)))
             names[name] = max(names.get(name, 0), score)
+            declared[path] = max(declared.get(path, 0), score)
 
     terms = sorted(words - {"cve", "cwe", "repository", "finding"}, key=lambda w: (-len(w), w))[:16]
-    for hit in index.search(" ".join(terms), limit=16):
-        path = hit["path"]
-        if path.lower().endswith((".go", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".py", ".java")):
-            best = []
-            for line, content in enumerate(lines(path), 1):
-                hits = words.intersection(re.findall(r"[a-z_][a-z_0-9]*", content.lower()))
-                if hits:
-                    best.append((-len(hits), line, content.strip()[:100], ", ".join(sorted(hits)[:3])))
-            for negative_count, line, content, reason in sorted(best)[:4]:
-                add(path, line, "source", -3 * negative_count, content, reason)
+    searched = [hit["path"] for hit in index.search(" ".join(terms), limit=16)]
+    # Files the text points at: search hits, then files that declare matching names, best first.
+    files = list(dict.fromkeys(searched + sorted(declared, key=lambda p: -declared[p])))
+    for path in files:
+        if not path.lower().endswith(SOURCE_SUFFIXES):
+            continue
+        best, sinks = [], []
+        for line, content in enumerate(lines(path), 1):
+            hits = words.intersection(re.findall(r"[a-z_][a-z_0-9]*", content.lower()))
+            if hits and path in searched:
+                best.append((-len(hits), line, content.strip()[:100], ", ".join(sorted(hits)[:3])))
+            for title, pattern in sink_patterns:
+                if pattern.search(content) and not content.strip().startswith(("#", "//", "*", "/*", "import ")):
+                    sinks.append((-len(hits), line, content.strip()[:100], title))
+                    break
+        for negative_count, line, content, reason in sorted(best)[:4]:
+            add(path, line, "source", -3 * negative_count, content, reason)
+        for negative_count, line, content, title in sorted(sinks)[:SINK_LINES_PER_FILE]:
+            add(path, line, "sink", 4 - negative_count, content, f"{title} sink")
 
     usages = {}
     for name in sorted(names, key=lambda n: (-names[n], n))[:24]:
@@ -314,14 +377,61 @@ def source_locations(index, evidence):
             score += bool(usage)
             detail = f"{label} (matches {reason})" + (f"; used at {usage}" if usage else "")
         else:
-            _, label, reason = signals.get("reference") or signals["source"]
-            detail = f"{label} ({reason})"
+            _, label, reason = signals.get("reference") or signals.get("source") or signals["sink"]
+            reasons = [reason] + [signals[k][2] for k in ("source", "sink") if k in signals and signals[k][2] != reason]
+            detail = f"{label} ({'; '.join(reasons)})"
         ranked.append((-score, path, line, detail))
-    return [f"{path}:{line} {detail}" for _, path, line, detail in sorted(ranked)[:6]]
+    chosen = sorted(ranked)[:limit]
+    result = []
+    for _, path, line, detail in chosen:
+        if " (matches " not in detail:
+            around = enclosing_symbol(index, path, line)
+            if around:
+                detail += f" in {around}"
+        result.append((path, line, detail))
+    return result
 
 
-def build_repo_brief(workspace, index, goal="", evidence="", budget=4000):
-    """One bounded overview of layout, dependencies and CI, tuned to the task."""
+def source_locations(index, evidence, sink_patterns=(), limit=6):
+    """``rank_locations`` as ``path:line detail`` lines."""
+    return [f"{path}:{line} {detail}" for path, line, detail in rank_locations(index, evidence, sink_patterns, limit)]
+
+
+def file_outline(index, paths, budget=2400, per_file=24):
+    """One line per file: its classes, functions and methods with line spans, within ``budget`` characters."""
+    lines, used = [], 0
+    for path in paths:
+        try:
+            rows = index.db.execute("SELECT name,kind,start,end,parent FROM symbols WHERE path=? ORDER BY start,name",
+                                    (path,)).fetchall()
+        except Exception:
+            rows = []
+        if not rows:
+            continue
+        items = []
+        for name, kind, first, last, parent in rows[:per_file]:
+            label = f"class {name}" if kind == "class" else (f"{parent}.{name}" if parent and parent != name else name)
+            items.append(f"{label} L{first}" + (f"-{last}" if last and last > first else ""))
+        entry = f"{path}: " + ", ".join(items) + (f", +{len(rows) - per_file} more" if len(rows) > per_file else "")
+        if used + len(entry) > budget:
+            if not lines:
+                lines.append(entry[:budget] + "…")
+            break
+        lines.append(entry)
+        used += len(entry) + 1
+    return lines
+
+
+TYPED_TASKS = {"security_fix", "bug_fix", "feature"}
+SUSPECT_LIMIT = 8
+OUTLINE_FILES = 6
+
+
+def build_repo_brief(workspace, index, goal="", evidence="", budget=4000, task_type=None):
+    """One bounded overview of layout, dependencies and CI, tuned to the task.
+
+    For a typed task (``security_fix``, ``bug_fix``, ``feature``) it leads with ranked suspect locations and an
+    outline of the files they are in, and asks the model to choose one before editing."""
     sections = []
     try:
         languages = index.db.execute(
@@ -343,8 +453,29 @@ def build_repo_brief(workspace, index, goal="", evidence="", budget=4000):
             sections.append("Locations the evidence points at (stack frames resolved to this repository, failing "
                             "tests and the code they exercise). Read them first, and confirm the location before "
                             "editing:\n" + "\n".join(located))
+    else:
+        located = []
+    typed = task_type in TYPED_TASKS
     repair = bool(evidence and re.search(r"CVE-|vulnerab", f"{goal} {evidence}", re.I))
-    if repair:
+    if typed:
+        from kido.agent.playbooks import sinks
+        patterns = sinks(goal, evidence) if task_type == "security_fix" else []
+        ranked = rank_locations(index, evidence or goal, patterns, limit=SUSPECT_LIMIT)
+        if ranked:
+            basis = "names and words in the task, where those names are used"
+            if patterns:
+                basis += ", and code typical of " + " and ".join(title.lower() for title, _ in patterns)
+            sections.append(f"Suspect locations, best first (ranked by {basis}). Read the top ones, then record in "
+                            "update_notes which one you believe is the cause and why before editing:\n"
+                            + "\n".join(f"{i}. {path}:{line} {detail}" for i, (path, line, detail) in enumerate(ranked, 1)))
+        paths = [re.match(r"([^\s:]+)", item).group(1) for item in located]
+        paths += [m.group(1) for item in located for m in [re.search(r"exercises (\S+)", item)] if m]
+        paths += [path for path, _, _ in ranked]
+        outline = file_outline(index, [p for p in dict.fromkeys(paths) if p.lower().endswith(SOURCE_SUFFIXES)][:OUTLINE_FILES])
+        if outline:
+            sections.append("Outline of those files (symbols with line spans; get_symbol_definition reads one):\n"
+                            + "\n".join(outline))
+    elif repair:
         locations = source_locations(index, evidence)
         if locations:
             sections.append("Candidate source locations:\n" + "\n".join(locations))

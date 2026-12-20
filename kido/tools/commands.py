@@ -31,11 +31,12 @@ environment, with its dependencies installed and no network access. Your file ed
 before each command; anything a command creates or changes there is not part of your change.
 Work like this:
 1. Reproduce the problem first: write a small script or test under /tmp (for example with a heredoc)
-   that exercises the vulnerable or broken behaviour, and run it.
+   that exercises the vulnerable or broken behaviour, and run it. An edit sent before any command has run
+   is refused once.
 2. Fix the code with the editing tools.
 3. Run the reproduction again and confirm it now behaves correctly. Then run the existing tests closest
    to the code you changed with compare_tests, which runs them on the original code too and reports only
-   the failures your change caused.
+   the failures your change caused. check_build compiles and type-checks around your edits.
 4. Turn the reproduction into a regression test in the project's own test suite, next to the existing
    tests for that code, and prove it with verify_regression_test: it must fail without your fix and pass
    with it. If no meaningful test is possible, say why in your summary.

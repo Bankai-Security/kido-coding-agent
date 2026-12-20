@@ -46,6 +46,11 @@ class ModelRefused(Exception):
 
 class AnthropicProvider(ModelProvider):
     native_default = True
+    # Every current Claude model serves at least this; Kido caps the history well below it anyway.
+    CONTEXT_TOKENS = 200000
+
+    def context_tokens(self):
+        return self.CONTEXT_TOKENS
 
     def __init__(self, model=DEFAULT_MODEL, api_key=None, endpoint=None, timeout=180, max_tokens=None,
                  reasoning_effort=None, max_retries=5, max_retry_wait=120, refusal_fallback=True, client=None):

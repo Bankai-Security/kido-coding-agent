@@ -20,7 +20,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from kido.bench.security import patcheval, swe, vul4j
+from kido.bench.security import diagnose, patcheval, swe, vul4j
 
 # Modal Sandbox list prices (USD, Dec 2026): CPU and memory are billed at 3x the Function rate.
 # Used only for the per-task estimate in the report. Modal's dashboard is the real figure.
@@ -59,6 +59,10 @@ class Bench:
 
     def write_submission(self, out_dir, records, tasks_by_id):
         raise NotImplementedError
+
+    def reference_regions(self, task):
+        """``{path: [(start, end)]}`` the reference fix changes, for localization metrics; None if unknown."""
+        return None
 
 
 class PatchEvalBench(Bench):
@@ -107,6 +111,9 @@ class PatchEvalBench(Bench):
 
     def evaluate_script(self, task):
         return patcheval.evaluate_script(task)
+
+    def reference_regions(self, task):
+        return diagnose.reference_from_functions((task.get("grading") or {}).get("vul_func"))
 
     def interpret(self, task, code, stdout, stderr, patch=""):
         passed = code == 0
@@ -168,6 +175,9 @@ class SWEBench(Bench):
     def evaluate_script(self, task):
         return swe.evaluate_script(task)
 
+    def reference_regions(self, task):
+        return diagnose.reference_from_patch((task.get("grading") or {}).get("patch"))
+
     def interpret(self, task, code, stdout, stderr, patch=""):
         return swe.grade(task, patch, stdout + "\n" + stderr)
 
@@ -220,6 +230,25 @@ def load_records(out_dir):
 MODAL_RESERVE_USD = 0.15
 
 
+def check_resume_settings(out_dir, settings, control):
+    """Refuse to resume a run directory whose finished tasks ran with or without commands when this run
+    would do the other: one report would mix two setups. Commands became the default for PatchEval and
+    SWE-bench, so an older directory needs --no-commands to resume."""
+    previous_path = out_dir / "settings.json"
+    if control or not previous_path.is_file() or not load_records(out_dir):
+        return
+    try:
+        previous = json.loads(previous_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if previous.get("control"):
+        return
+    before, now = bool(previous.get("commands")), bool(settings.get("commands"))
+    if before != now:
+        raise SystemExit(f"{out_dir} holds results from runs {'with' if before else 'without'} commands; resume it "
+                         f"with {'--commands' if before else '--no-commands'}, or use a new --out directory")
+
+
 def run(bench, tasks, backend, out_dir, settings=None, concurrency=4, max_cost=None, control=None,
         retry_errors=False, log=print, max_modal_cost=None):
     """Run ``tasks`` and append one record per task to ``out_dir/results.jsonl``. Returns the report.
@@ -230,6 +259,7 @@ def run(bench, tasks, backend, out_dir, settings=None, concurrency=4, max_cost=N
     settings = settings or {}
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    check_resume_settings(out_dir, settings, control)
     (out_dir / "tasks.json").write_text(json.dumps(tasks, indent=2), encoding="utf-8")
     (out_dir / "settings.json").write_text(json.dumps({**settings, "benchmark": bench.name, "control": control},
                                                       indent=2), encoding="utf-8")
@@ -342,6 +372,12 @@ def process(bench, task, backend, settings, control):
             passed, category = bench.interpret(task, step["code"], step["stdout"], step["stderr"], patch=patch)
             record.update(passed=passed, category=category, eval_exit=step["code"], eval_seconds=round(step["seconds"], 2),
                           eval_log=_tail(step["stdout"] + "\n" + step["stderr"]))
+        if not control:
+            # Measured against the reference fix on the host; the agent never sees it.
+            located = diagnose.localization(bench.reference_regions(task), record.get("diff") or record.get("patch"))
+            if located is not None:
+                record["localization"] = located
+            record["failure_mode"] = diagnose.failure_mode(record)
     except Exception as error:  # one broken task must not stop the run
         phase = getattr(error, "phase", "run")
         record.update(status="error", phase=phase, error=f"{type(error).__name__}: {error}"[:4000], passed=False)
@@ -401,6 +437,8 @@ def report(bench, out_dir):
         "median_agent_seconds": median(r.get("agent_seconds") for r in scored),
         "median_task_seconds": median(r.get("seconds") for r in scored),
     }
+    if not any(r.get("control") for r in records):
+        summary["diagnostics"] = diagnose.summarize(scored)
     if any(r.get("control") for r in records):
         summary["control"] = sorted({r["control"] for r in records if r.get("control")})
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
@@ -422,6 +460,16 @@ def format_summary(summary):
     lines.append(f"outcomes: {summary['categories']}; Kido status: {summary['kido_status']}")
     lines.append(f"model cost ${summary['model_cost_usd']} (per task {summary['model_cost_per_task_usd']}, "
                  f"source {summary['cost_source'] or 'none'}); Modal estimate ${summary['modal_usd_estimate']}")
+    diagnostics = summary.get("diagnostics") or {}
+    if diagnostics.get("localization_measured"):
+        lines.append(f"localization over {diagnostics['localization_measured']} task(s): right file "
+                     f"{diagnostics['file_hit_rate']:.0%}, right region {diagnostics['region_hit_rate']:.0%}")
+    if diagnostics.get("runs_with_commands"):
+        lines.append(f"before the first edit: a check ran in {diagnostics['checked_before_edit_rate']:.0%}, the problem "
+                     f"was reproduced in {diagnostics['reproduction_rate']:.0%} of {diagnostics['runs_with_commands']} "
+                     "run(s) with commands")
+    if diagnostics.get("failure_modes"):
+        lines.append(f"failure modes: {diagnostics['failure_modes']}")
     lines.append(f"median tokens: prompt {summary['median_prompt_tokens']}, completion "
                  f"{summary['median_completion_tokens']}, cache read {summary['median_cache_read_tokens']}; "
                  f"median agent {summary['median_agent_seconds']}s, task {summary['median_task_seconds']}s")

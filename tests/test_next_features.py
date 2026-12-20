@@ -58,11 +58,11 @@ def pytest_like(root, failing_with_fix, failing_before):
 
 class CompareTestsTests(RepoCase):
     def run_compare(self, executor, extra=()):
-        provider = ScriptedProvider([EDIT, tool("compare_tests", command="pytest tests"), *extra,
+        provider = ScriptedProvider([EDIT, EDIT, tool("compare_tests", command="pytest tests"), *extra,
                                      final("Done"), final("Done; no regression test possible")])
         result = run_task(self.root, "Fix parse", provider=provider, lookup_client=False, self_review=False,
                           command_executor=executor)
-        return result, provider.requests[2][-1]["content"]
+        return result, provider.requests[3][-1]["content"]
 
     def test_only_failures_the_change_caused_count(self):
         result, observation = self.run_compare(pytest_like(self.root, ["test_old", "test_strip"], ["test_old"]))
@@ -78,16 +78,18 @@ class CompareTestsTests(RepoCase):
 
     def test_exit_codes_when_the_output_names_no_tests(self):
         def run(command, timeout):
+            if command.startswith("python -m py_compile"):  # the finish gate's build check
+                return {"exit_code": 0, "output": ""}
             fixed = "(value or '')" in (self.root / "app.py").read_text(encoding="utf-8")
             return {"exit_code": 2 if fixed else 0, "output": "Segmentation fault"}
         result, _ = self.run_compare(run)
         self.assertEqual(result.test_comparison["status"], "new_failures")
 
     def test_finish_asks_for_a_comparison_once(self):
-        provider = ScriptedProvider([EDIT, final("Fixed"), final("Fixed; no harness here")])
+        provider = ScriptedProvider([EDIT, EDIT, final("Fixed"), final("Fixed; no harness here")])
         run_task(self.root, "Fix parse", provider=provider, lookup_client=False, self_review=False,
                  command_executor=lambda c, t: {"exit_code": 0, "output": ""})
-        self.assertIn(COMPARE_TESTS_REQUEST, provider.requests[2][-1]["content"])
+        self.assertIn(COMPARE_TESTS_REQUEST, provider.requests[3][-1]["content"])
 
 
 class PlaybookTests(unittest.TestCase):
@@ -115,7 +117,7 @@ class StrongModelTests(RepoCase):
                       new_text="return str(value or '').strip()")
         third = tool("edit_file", path="app.py", old_text="return str(value or '').strip()",
                      new_text="return str(value or '').strip() or ''")
-        base = ScriptedProvider([EDIT, tool("run_command", command="pytest -q"), second,
+        base = ScriptedProvider([EDIT, EDIT, tool("run_command", command="pytest -q"), second,
                                  tool("run_command", command="pytest -q -x"), third,
                                  tool("run_command", command="pytest -k parse"), final("Base again")], "base")
         strong = ScriptedProvider([tool("revert_changes", reason="Guarding None is not the bug")]
@@ -123,10 +125,10 @@ class StrongModelTests(RepoCase):
         events = []
         result = run_task(self.root, "Fix parse", provider=base, strong_provider=strong, lookup_client=False,
                           self_review=False, command_executor=lambda c, t: {"exit_code": 1, "output": "boom"},
-                          budget={"max_steps": 13}, on_event=lambda kind, data: events.append(kind))
+                          budget={"max_steps": 14}, on_event=lambda kind, data: events.append(kind))
         self.assertIn(json.dumps(RETRY_NOTE)[1:-1], strong.requests[0][-1]["content"])
         self.assertEqual(len(strong.requests), 6)  # STRONG_STEPS steps, then the regular model again
-        self.assertEqual(len(base.requests), 7)
+        self.assertEqual(len(base.requests), 8)
         self.assertEqual(result.usage["strong_model_calls"], 6)
         self.assertEqual(events.count("strong_model"), 6)
 

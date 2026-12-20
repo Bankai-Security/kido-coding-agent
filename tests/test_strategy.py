@@ -119,19 +119,36 @@ class RevertTests(RepoCase):
         self.assertIn("the bug is in the caller", observation)
         self.assertIn("update_notes", observation)
 
-    def test_notes_on_editing_before_reproducing_and_on_stacked_failing_fixes(self):
+    def test_first_edit_before_reproducing_is_refused_once_and_stacked_failing_fixes_get_a_note(self):
         third = tool("edit_file", path="app.py", old_text="return str(value or '').strip()",
                      new_text="return str(value or '').strip() or ''")
         failing = lambda command, timeout: {"exit_code": 1, "output": "AssertionError"}
         provider = ScriptedProvider([
-            EDIT, tool("run_command", command="pytest -q"), SECOND, tool("run_command", command="pytest -q -x"),
+            EDIT, EDIT, tool("run_command", command="pytest -q"), SECOND, tool("run_command", command="pytest -q -x"),
             third, tool("run_command", command="pytest -q -k parse"), final("Done"), final("Done; no test")])
         run_task(self.root, "Fix parse", provider=provider, lookup_client=False, self_review=False,
                  command_executor=failing)
         observations = [r[-1]["content"] for r in provider.requests[1:]]
+        # The first edit is refused and not applied; the same edit sent again goes through.
         self.assertIn(json.dumps(REPRODUCE_NOTE)[1:-1], observations[0])
-        self.assertFalse(any(json.dumps(RETRY_NOTE)[1:-1] in o for o in observations[:5]))
-        self.assertIn(json.dumps(RETRY_NOTE)[1:-1], observations[5])
+        self.assertIn('"success": false', observations[0].replace('"success":false', '"success": false'))
+        self.assertNotIn(json.dumps(REPRODUCE_NOTE)[1:-1], observations[1])
+        self.assertFalse(any(json.dumps(RETRY_NOTE)[1:-1] in o for o in observations[:6]))
+        self.assertIn(json.dumps(RETRY_NOTE)[1:-1], observations[6])
+
+    def test_no_refusal_once_a_command_has_run_or_without_commands(self):
+        ran = lambda command, timeout: {"exit_code": 1, "output": "AttributeError"}
+        provider = ScriptedProvider([tool("run_command", command="python repro.py"), EDIT, final("Done"),
+                                     final("Done; no test"), final("Done; nothing to compare")])
+        run_task(self.root, "Fix parse", provider=provider, lookup_client=False, self_review=False,
+                 command_executor=ran)
+        self.assertNotIn(json.dumps(REPRODUCE_NOTE)[1:-1], provider.requests[2][-1]["content"])
+        self.assertIn("(value or '')", (self.root / "app.py").read_text(encoding="utf-8"))
+        (self.root / "app.py").write_bytes(b"def parse(value):\n    return value.strip()\n")
+        plain = ScriptedProvider([EDIT, final("Done")])
+        self.assertEqual(run_task(self.root, "Fix parse", provider=plain, lookup_client=False,
+                                  self_review=False).status, "completed")
+        self.assertNotIn(json.dumps(REPRODUCE_NOTE)[1:-1], plain.requests[1][-1]["content"])
 
 
 class AttemptTests(RepoCase):

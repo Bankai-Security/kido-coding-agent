@@ -194,12 +194,46 @@ class OpenAICompatibleProvider(ModelProvider):
             {"id":slot["id"] or f"call_{index}","name":slot["name"],"arguments":slot["arguments"] or "{}"}
             for index,slot in sorted(calls.items())]}
 
+    def context_tokens(self):
+        """The model's context window in tokens, or None when unknown. Set ``context_window`` to state it; for
+        OpenRouter it is read once from the model's endpoint list (the pinned provider's, when one is)."""
+        if getattr(self, "context_window", None):
+            return int(self.context_window)
+        if "openrouter.ai" not in self.endpoint or getattr(self, "_context_checked", False):
+            return getattr(self, "_context_tokens", None)
+        self._context_checked, self._context_tokens = True, None
+        base = self.endpoint.rsplit("/chat/completions", 1)[0]
+        try:
+            response = httpx.get(f"{base}/models/{self.model}/endpoints", timeout=10,
+                                 headers={**getattr(self, "extra_headers", {}),
+                                          **({"Authorization": f"Bearer {self.api_key}"} if self.api_key else {})})
+            response.raise_for_status()
+            self._context_tokens = openrouter_context(response.json(), (getattr(self, "routing", None) or {}).get("order"))
+        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+            pass
+        return self._context_tokens
+
     def detect(self):
         try:
             response=httpx.get(self.endpoint.rsplit("/chat/completions",1)[0]+"/models",timeout=3)
             return {"available":response.is_success,"status_code":response.status_code,"capabilities":dict(self.capabilities)}
         except httpx.HTTPError as error:
             return {"available":False,"error":str(error),"capabilities":dict(self.capabilities)}
+
+
+def openrouter_context(body, order=None):
+    """Context length from OpenRouter's ``/models/{id}/endpoints`` reply: the first pinned provider's, else
+    the smallest any endpoint serves (a request may land on any of them)."""
+    data = (body or {}).get("data") or {}
+    endpoints = [e for e in data.get("endpoints") or [] if isinstance(e, dict) and e.get("context_length")]
+    for wanted in order or []:
+        for endpoint in endpoints:
+            names = {str(endpoint.get(key) or "").lower() for key in ("tag", "provider_name", "name")}
+            if any(name == wanted.lower() or name.startswith(wanted.lower() + "/") for name in names):
+                return int(endpoint["context_length"])
+    if endpoints:
+        return min(int(e["context_length"]) for e in endpoints)
+    return int(data["context_length"]) if data.get("context_length") else None
 
 
 def normalize_endpoint(endpoint):

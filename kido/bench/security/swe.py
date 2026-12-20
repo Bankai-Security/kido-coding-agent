@@ -77,7 +77,7 @@ GRADING_KEYS = ("instance_id", "repo", "version", "FAIL_TO_PASS", "PASS_TO_PASS"
 
 def task(sample):
     """A run task. ``grading`` (tests, eval script and reference patch) never reaches the agent container."""
-    return {"benchmark": NAME, "id": sample["instance_id"], "goal": GOAL,
+    return {"benchmark": NAME, "task_type": "bug_fix", "id": sample["instance_id"], "goal": GOAL,
             "evidence": str(sample.get("problem_statement") or "").strip(), "language": "Python",
             "image": image_of(sample), "repo": sample.get("repo"),
             "grading": {key: sample.get(key) for key in GRADING_KEYS if sample.get(key) is not None}}

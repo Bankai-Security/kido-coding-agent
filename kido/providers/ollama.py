@@ -25,6 +25,10 @@ class OllamaProvider(ModelProvider):
         # "length" when num_predict cut the reply off (Ollama's done_reason).
         self.last_finish_reason = None
 
+    def context_tokens(self):
+        """The num_ctx sent with every request: the window the model really gets."""
+        return int(self.context_window)
+
     def chat(self, messages, structured=False, stream=False, on_chunk=None):
 
         payload = {

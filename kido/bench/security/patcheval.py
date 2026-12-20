@@ -73,7 +73,7 @@ def stratified(items, count, seed, key):
 
 
 def task(sample):
-    return {"benchmark": NAME, "id": sample["cve_id"], "goal": GOAL,
+    return {"benchmark": NAME, "task_type": "security_fix", "id": sample["cve_id"], "goal": GOAL,
             "evidence": str(sample.get("cve_description") or "").strip(),
             "language": sample["programming_language"], "image": sample["image_url"],
             "repo": sample.get("repo"), "workdir": sample.get("workdir"),

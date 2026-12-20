@@ -18,7 +18,8 @@ from unittest.mock import Mock
 
 from kido.api import run_task
 from kido.bench.security import common, patcheval
-from kido.bench.security.__main__ import main as cli, settings_from, build_parser
+from kido.bench.security.__main__ import main as cli, effective_budget, settings_from, build_parser
+from kido.bench.security.runner import check_resume_settings
 from kido.bench.security.environment import RESTART_NOTE, TaskEnvironment, command_script, sync_archive, truncate
 from kido.tools.commands import GUIDANCE, MAX_TIMEOUT, RunCommandTool
 
@@ -128,7 +129,8 @@ class WorkerSyncTests(unittest.TestCase):
 
     def test_solve_gives_kido_the_tool_and_the_larger_budget(self):
         requests = []
-        script = [tool("edit_file", path="index.js", old_text="exec(", new_text="execFile("),
+        edit = tool("edit_file", path="index.js", old_text="exec(", new_text="execFile(")
+        script = [edit, edit,  # sent twice: the first edit before any command is refused once (reproduce first)
                   tool("run_command", command="node /tmp/poc.js"), final("Fixed"),
                   # Asked once for a proven regression test; a fix without one is still submitted.
                   final("Fixed; the project has no test harness for this file")]
@@ -286,6 +288,27 @@ class CliTests(unittest.TestCase):
             cli(["vul4j", "--out", "o", "--commands", "--dataset", "x.csv"])
         self.assertIn("PatchEval and SWE-bench only", str(stopped.exception))
 
+    def test_commands_are_on_by_default_where_the_benchmark_supports_them(self):
+        parse = build_parser().parse_args
+        self.assertTrue(settings_from(parse(["patcheval", "--dataset", "d.json", "--out", "o"]))["commands"])
+        self.assertTrue(settings_from(parse(["swebench", "--out", "o"]))["commands"])
+        self.assertFalse(settings_from(parse(["vul4j", "--out", "o"]))["commands"])
+        blind = parse(["patcheval", "--dataset", "d.json", "--out", "o", "--no-commands"])
+        self.assertFalse(settings_from(blind)["commands"])
+        self.assertEqual(effective_budget(blind), common.DEFAULT_BUDGET)
+
+    def test_resuming_refuses_a_directory_run_the_other_way(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            (out / "settings.json").write_text(json.dumps({"commands": False, "control": None}), encoding="utf-8")
+            (out / "results.jsonl").write_text(json.dumps({"id": "CVE-1", "status": "completed"}) + "\n",
+                                               encoding="utf-8")
+            with self.assertRaises(SystemExit) as stopped:
+                check_resume_settings(out, {"commands": True}, None)
+            self.assertIn("--no-commands", str(stopped.exception))
+            check_resume_settings(out, {"commands": False}, None)  # the same setup resumes
+            check_resume_settings(out, {"commands": True}, "gold")  # grader checks run no agent
+
     def test_dry_run_reports_the_command_budget(self):
         with tempfile.TemporaryDirectory() as temp:
             dataset = Path(temp) / "d.json"
@@ -294,7 +317,7 @@ class CliTests(unittest.TestCase):
             out = io.StringIO()
             with redirect_stdout(out):
                 cli(["patcheval", "--dataset", str(dataset), "--out", str(Path(temp) / "o"), "--commands", "--dry-run"])
-        self.assertIn("800000 tokens and 100 steps", out.getvalue())
+        self.assertIn("1200000 tokens and 100 steps", out.getvalue())
         self.assertIn("network-less", out.getvalue())
 
 

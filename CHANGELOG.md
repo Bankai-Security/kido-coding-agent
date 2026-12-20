@@ -1,6 +1,36 @@
 # Changelog
 
 ## Unreleased
+- `add_check`: reproduction scripts (fail without the fix, pass with it) and, for `security_fix`, bypass checks
+  that try variants of the attack. With several attempts and commands, each attempt is asked for them, and every
+  attempt's checks run against every other's fix; a fix another attempt's bypass check gets through ranks last.
+  `run_task(attempt_providers=[...])` and `--attempt-models` vary the model per attempt.
+- Benchmarks: two attempts per task by default when commands are on.
+- `check_build`: compile and type checks for the edited files' toolchains, counting only errors the change adds;
+  run automatically before finishing, with new errors sent back to the model (at most twice).
+- Planner: `run_task(planner_model=...)` / `--planner-model` plans the first steps without editing and writes the
+  plan into the notes; the regular model carries it out (`usage.planner_calls`).
+- Evaluation: `--eval` (30 tasks, fixed seed); records gain `localization` (against the reference fix) and
+  `failure_mode`, results gain `diagnostics` (a check before the first edit, the problem reproduced), and
+  `summary.json` reports the rates.
+- Task types: `run_task(task_type=...)` with `security_fix`, `bug_fix` and `feature`, each with its own prompt
+  and workflow; `remediation` (the default) keeps the CI and dependency prompt. PatchEval and Vul4J run as
+  `security_fix`, SWE-bench as `bug_fix`.
+- Localization: typed tasks get ranked suspect locations (named declarations, top search lines, their usages,
+  and for `security_fix` the sinks of the vulnerability class), each with its enclosing function, plus an
+  outline of those files. The model is asked to choose one in `update_notes` before editing.
+- History sized to the model: when `history_char_budget` is not set, headless runs use half the model's
+  context window, between 8,000 and 240,000 characters. OpenRouter windows are read from its endpoint list;
+  Claude counts as 200k and Ollama uses `num_ctx`.
+- `recall_observation`: output removed by compaction is kept, and the note that replaces it names an id to
+  bring it back without re-running the tool. Checkpoints keep it (at most 2 MB a run).
+- Benchmarks: token caps grew with the history: 1.2M with commands, 700k without.
+- Benchmarks: PatchEval and SWE-bench give Kido `run_command` by default (100 steps, 800k tokens, now 1.2M);
+  `--no-commands` keeps the older setup. Resuming a run directory with the other setup is refused, so older
+  results need `--no-commands` to resume. Vul4J still has no commands.
+- Reproduce first: in headless runs with `run_command`, the first edit sent before any command has run is
+  refused once and not applied. Sending the same edit again applies it. This replaces the reminder that came
+  after such an edit.
 - `run_command` for every kind of run, not just benchmarks:
   - Interactive CLI: shell commands in the workspace, each one approved by the user.
   - Headless runs and `kido serve`: opt-in with `KIDO_SANDBOX_IMAGE` (an image, or `devcontainer`). Each run

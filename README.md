@@ -108,8 +108,9 @@ system.
 - **Localization from evidence:** stack frames in the evidence (Python, Java/Kotlin, JavaScript/TypeScript,
   Go, C#, Ruby and plain `file:line`) that resolve to files in the repository, and failing tests mapped to
   the code they import (Python, JavaScript) or are named after (Java, Go), lead the repository brief.
-  Frames in dependencies and the standard library are dropped. With `run_command`, an edit made before any
-  reproduction gets a reminder to reproduce first.
+  Frames in dependencies and the standard library are dropped. In headless runs with `run_command`, the first
+  edit sent before any command has run is refused once and not applied, so Kido reproduces the problem first;
+  sending the same edit again applies it (for changes no command can reproduce, such as a version bump).
 - **Precise navigation:** `navigate` asks the language's own analyzer for a symbol's definition, its real
   references (not every use of the same name) or its type and docs: jedi for Python
   (`pip install -e ".[navigation]"`), gopls for Go, and the TypeScript 5/6 language service through Node for
@@ -141,9 +142,44 @@ system.
   others. It stops early once an attempt passes every check (with commands, after at least two attempts).
   Later attempts sample more freely and are told why earlier ones were discarded. Cost grows with each
   attempt; `result.attempts` lists them, with `pooled_tests` passed and run.
+- **Checks that judge attempts:** with several attempts and commands, each attempt is asked to save its
+  reproduction with `add_check(kind="reproduction")`: a script, kept outside the repository, that fails while
+  the problem exists and passes with the fix. `security_fix` attempts also save a bypass check
+  (`kind="bypass"`) that tries variants of the attack (other encodings, paths, payloads). Every attempt's
+  checks run against every other attempt's fix: reproductions count with the regression tests, and a fix that
+  another attempt's bypass check gets through ranks below every fix it does not (`bypassed` in
+  `result.attempts`). `run_task(attempt_providers=[...])` gives attempts different models, so they do not all
+  fail the same way.
+- **Build check:** with commands, `check_build` compiles and type-checks around the edited files (py_compile,
+  `node --check`, `go build` plus test compilation, `tsc --noEmit`, `cargo check`, Maven or Gradle
+  test-compile, `dotnet build`, `php -l`, `ruby -c`). It runs again on the original files when it fails, and
+  reports only errors the change adds, so a project that cannot build offline is not blamed on the fix. Before
+  a run finishes it runs automatically, and new errors go back to the model (twice at most).
+  `result.build_check` has the last result.
+- **Planner and coder:** `run_task(planner_model=...)` (or `planner_provider=`) lets a stronger model take the
+  first steps (up to eight): it investigates without editing, writes the plan into the notes, and the regular
+  model carries it out. Only those steps pay the planner's price; `usage` reports `planner_calls`.
+- **Run diagnostics:** `result.diagnostics` says whether a check ran, and whether it showed the problem,
+  before the first edit.
 - **Cache-friendly history:** once history passes `history_char_budget`, the oldest tool output is trimmed
   in one batch down to 60% of the budget, so the earlier messages, and the provider's prompt cache over
   them, stay unchanged for many steps. `usage` reports `compactions` and `cache_hit_rate`.
+- **History sized to the model:** headless runs that don't set `history_char_budget` size it from the model's
+  context window: half of it, between 8,000 and 240,000 characters (about 60k tokens; every step resends the
+  history, so the cap bounds cost). The window comes from OpenRouter's endpoint list (the pinned provider's),
+  200k for Claude, and `num_ctx` for Ollama. Unknown windows keep the 60,000 default.
+- **Recalling trimmed output:** compaction keeps what it removes, and its note names an id;
+  `recall_observation(id)` shows that output again, as it was, without re-running the tool.
+- **Task types:** `run_task(task_type=...)` picks the prompt and workflow. `remediation` (the default) is CI,
+  deployment and dependency findings; `security_fix` is a vulnerability in the project's own code (find the
+  input and the sink, fix every instance); `bug_fix` is an issue report (expected against actual behaviour, the
+  general case, no special-casing); `feature` is new behaviour in the project's conventions.
+- **Localization before editing:** typed tasks start with a ranked list of suspect locations, and the model is
+  asked to choose one in `update_notes` before it edits. The ranking combines declarations named in the task,
+  the lines search ranks highest, where those names are used, and for `security_fix`, lines that perform the
+  operation the vulnerability class abuses (a file join for path traversal, a shell call for command injection,
+  by CWE or wording). Each suspect names its enclosing function, and an outline of those files' classes and
+  functions, with line spans, follows.
 
 ### 2. Atomic, Verifiable Changes
 Each write goes to a temporary file and is then atomically renamed into place. Before applying a
@@ -492,6 +528,7 @@ result = run_task(
     budget={"max_steps": 40},
     self_review=True,           # one review pass and a PR description
     command_executor=ContainerExecutor("python:3.12"),  # optional: run_command in a throwaway container
+    task_type="remediation",    # or "security_fix", "bug_fix", "feature"
 )
 
 result.status          # completed | no_change | escalated | guard_rejected | gave_up | budget_exhausted | cancelled | error
@@ -677,13 +714,15 @@ patch is graded by that benchmark's own tests, in containers on [Modal](https://
 | [Vul4J](https://github.com/tuhh-softsec/vul4j) | 79 Java vulnerabilities with PoV tests | CVE, CWE and the failing PoV test names | `vul4j evaluate`: compiles, PoV tests pass, marked SpotBugs warnings gone |
 | [SWE-bench Verified](https://www.swebench.com) | 500 Python GitHub issues | The issue text only | The official harness's report: FAIL_TO_PASS tests now pass and PASS_TO_PASS still do |
 
+PatchEval and Vul4J run as `security_fix` tasks and SWE-bench as `bug_fix`.
+
 **SWE-bench** needs `pip install -e ".[bench,swebench]"` (the official `swebench` package, version 5 or later,
 which supplies each instance's image, eval script and log parser). Grading applies the patch with the
 harness's own fallback chain in a fresh container of the instance image and scores the log with
 `get_eval_report`. Kido works on `/testbed` without its Git history. Test files Kido changes or adds are left
 out of the submitted patch (records list them as `test_files_not_submitted`): the benchmark applies its own
 test patch, and Kido's tests are not what is graded. The reference patch, test names and eval script stay
-on the host; the agent container never receives them. With `--commands`, commands run in the instance
+on the host; the agent container never receives them. Commands (on by default) run in the instance
 image with its conda environment active. `--control gold` checks the grader with the reference patch.
 
 Each task runs in three short-lived containers:
@@ -709,16 +748,20 @@ and test-integrity checks. Grading counts a missing patch as a failure either wa
 submits completed runs only; `--submit-any-diff` submits whatever is on disk. Each record says whether its
 patch came from an unfinished run (`submitted_unfinished`), so both rates can be reported.
 
-**Running commands (`--commands`, PatchEval only).** Kido gets a `run_command` tool. Each command runs
+**Running commands (on by default for PatchEval and SWE-bench; `--no-commands` to turn off).** Kido gets a
+`run_command` tool. Each command runs
 in a separate container of the task's own image, with the project's dependencies installed and no network.
 Before the first command, that container loses the grading script, the patch slot, every other top-level
 `/workspace` entry and the project's Git history, so no command can read the test that scores the task or
 the upstream fix. Kido's edits are copied in before every command; nothing a command changes comes back, so
 the patch is still exactly Kido's own edits. Kido is told to reproduce the problem under `/tmp`, fix it,
-and re-run the reproduction and the nearest tests. Runs get 100 steps and 800k tokens, the agent container
-lives an hour, and the command container (1 CPU, 2 GiB) is billed into each task's Modal estimate. Vul4J is
-refused: its containers need the network to fetch dependencies, and with it a command could fetch the
-fixed release.
+and re-run the reproduction and the nearest tests; its first edit before any command is refused once. Runs
+get 100 steps and 1.2M tokens, the agent container lives an hour, and the command container (1 CPU, 2 GiB)
+is billed into each task's Modal estimate. `--no-commands` gives the older setup: 60 steps, 700k tokens and
+no way to run anything. Vul4J never gets commands: its containers need the network to fetch dependencies,
+and with it a command could fetch the fixed release. A run directory keeps the setup it started with:
+resuming one with the other setup is refused, so results from before commands became the default need
+`--no-commands` to resume.
 
 **Model.** OpenRouter, pinned to one provider (`deepseek/deepseek-v4-flash-0731` on DeepInfra by default), so a
 run does not mix prices or quantizations.
@@ -741,10 +784,24 @@ python -m kido.bench.security vul4j --build-from vul4j --sample 2 --seed 1 --max
 # 3. Full runs.
 python -m kido.bench.security patcheval --dataset $DATA --concurrency 30 --max-cost 12 --max-modal-cost 17 --out runs/patcheval
 python -m kido.bench.security report runs/patcheval
-# SWE-bench: grader check, then a pilot with commands.
+# SWE-bench: grader check, then a pilot (with commands, the default).
 python -m kido.bench.security swebench --sample 2 --control gold --out runs/grader-swe
-python -m kido.bench.security swebench --sample 10 --commands --max-cost 2 --out runs/pilot-swe
+python -m kido.bench.security swebench --sample 10 --max-cost 2 --out runs/pilot-swe
 ```
+
+**Attempts.** With commands, each task gets two attempts by default (`--attempts` to change), and their
+reproduction and bypass checks judge each other's fixes. `--attempt-models a,b` gives successive attempts
+different models. `--planner-model` names a model that plans each task's first steps.
+
+**Evaluation set and diagnostics.** `--eval` runs a fixed set: 30 tasks sampled with `--seed` (default 0), so
+runs with different settings can be compared. Every report also measures, against the reference fix on the
+host (the agent never sees it):
+- localization: did Kido change the reference's files, and the same region (PatchEval: the dataset's vulnerable
+  functions; SWE-bench: within 8 lines of a reference change; not measured for Vul4J);
+- reproduction: in runs with commands, did a check run, and show the problem, before the first edit;
+- failure mode of each failed task: `no_patch`, `out_of_budget`, `patch_did_not_apply`, `compile_error`,
+  `wrong_spot` (another file) or `wrong_fix` (the right file). Each record has `localization` and
+  `failure_mode`; `summary.json` has the rates under `diagnostics`.
 
 `--strong-model` (with `--strong-provider-order`) names a stronger OpenRouter model for the steps where Kido
 is stuck; its calls count toward the same token cap and spend cap.
