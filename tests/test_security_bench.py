@@ -1,0 +1,290 @@
+"""Offline tests for the PatchEval and Vul4J adapters: no Modal, no model, no network."""
+
+import io
+import json
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+from kido.bench.security import common, patcheval, vul4j
+from kido.bench.security.__main__ import main as cli
+from kido.bench.security.modal_backend import extract
+from kido.bench.security.runner import PatchEvalBench, Vul4JBench, load_records, run
+
+
+def tool(name, **arguments):
+    return json.dumps({"action": "tool", "tool": name, "arguments": arguments})
+
+
+def final(answer="Done"):
+    return json.dumps({"action": "final", "answer": answer})
+
+
+class ScriptedProvider:
+    def __init__(self, responses):
+        self.responses = iter(responses)
+
+    def chat(self, messages, structured=False):
+        return next(self.responses)
+
+
+def git(cwd, *args):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout
+
+
+def tarball(files):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        for name, content in files.items():
+            data = content.encode("utf-8")
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+VULNERABLE = "const { exec } = require('child_process');\nfunction trim(input) { exec('ffmpeg -i ' + input); }\n"
+FIXED = "const { execFile } = require('child_process');\nfunction trim(input) { execFile('ffmpeg', ['-i', input]); }\n"
+
+
+class WorkspaceTests(unittest.TestCase):
+    def test_baseline_hides_history_and_diff_has_every_change(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "index.js").write_text(VULNERABLE, encoding="utf-8")
+            (root / ".gitignore").write_text("build/\n", encoding="utf-8")
+            (root / "build").mkdir()
+            (root / "build" / "out.txt").write_text("old\n", encoding="utf-8")
+            git(root, "init", "-q")
+            git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "vulnerable")
+            git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "the fix")
+            common.init_baseline(root)
+            self.assertEqual(git(root, "log", "--all", "--format=%s").split(), ["baseline"])
+            self.assertEqual(common.workspace_diff(root), "")
+            (root / "index.js").write_text(FIXED, encoding="utf-8")
+            (root / "new.js").write_text("module.exports = 1;\n", encoding="utf-8")
+            (root / "build" / "out.txt").write_text("new\n", encoding="utf-8")
+            diff = common.workspace_diff(root)
+        self.assertIn("--- a/index.js\n+++ b/index.js", diff)
+        self.assertIn("+const { execFile }", diff)
+        self.assertIn("+++ b/new.js", diff)
+        self.assertIn("+++ b/build/out.txt", diff)  # ignored by the project, still part of the patch
+        self.assertTrue(diff.endswith("\n"))
+
+    def test_extract_refuses_paths_outside_the_workspace(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaises(ValueError):
+                extract(tarball({"../escape.txt": "x"}), Path(temp) / "repo")
+            target = extract(tarball({"./src/a.py": "x = 1\n"}), Path(temp) / "repo")
+            self.assertEqual((target / "src" / "a.py").read_text(encoding="utf-8"), "x = 1\n")
+
+    def test_solve_returns_patch_only_for_completed_runs(self):
+        task = {"id": "CVE-1", "goal": patcheval.GOAL, "evidence": "Command injection in trim()"}
+        script = [tool("edit_file", path="index.js", old_text=VULNERABLE, new_text=FIXED), final("Used execFile")]
+        with tempfile.TemporaryDirectory() as temp:
+            (Path(temp) / "index.js").write_text(VULNERABLE, encoding="utf-8")
+            record = common.solve(task, temp, provider=ScriptedProvider(script), settings={"self_review": False})
+        self.assertEqual(record["status"], "completed")
+        self.assertEqual(record["changed_paths"], ["index.js"])
+        self.assertIn("+const { execFile }", record["patch"])
+        self.assertEqual(record["patch"], record["diff"])
+
+
+class ProviderTests(unittest.TestCase):
+    def test_requests_are_pinned_to_the_chosen_provider(self):
+        provider = common.OpenRouterProvider("deepseek/deepseek-v4-flash-0731", "key")
+        payload = provider._payload([{"role": "user", "content": "hi"}], stream=True)
+        self.assertEqual(payload["provider"], {"order": ["deepinfra"], "allow_fallbacks": False})
+        self.assertEqual(payload["model"], "deepseek/deepseek-v4-flash-0731")
+        self.assertEqual(payload["stream_options"], {"include_usage": True})
+        self.assertTrue(provider.native_default)
+        self.assertTrue(provider.endpoint.startswith("https://openrouter.ai/api/v1/"))
+        unpinned = common.OpenRouterProvider("m", "key", order=())
+        self.assertNotIn("provider", unpinned._payload([], stream=False))
+
+
+SAMPLES = [{"cve_id": f"CVE-2024-{i:04d}", "cve_description": f"Bug {i}", "programming_language": lang,
+            "repo": f"https://github.com/acme/Proj{i}", "image_url": f"ghcr.io/x:cve-{i}",
+            "cwe_info": {"CWE-78": {}}, "fix_func": [{"snippet": "secret fix"}]}
+           for i, lang in enumerate(["Go"] * 6 + ["JavaScript"] * 3 + ["Python"] * 1)]
+
+
+class PatchEvalTests(unittest.TestCase):
+    def test_task_shows_only_the_advisory(self):
+        task = patcheval.task(SAMPLES[0])
+        self.assertEqual(task["evidence"], "Bug 0")
+        self.assertNotIn("CWE", json.dumps(task))
+        self.assertNotIn("secret fix", json.dumps(task))
+        self.assertEqual(task["image"], "ghcr.io/x:cve-0")
+
+    def test_stratified_sample_is_proportional_and_reproducible(self):
+        chosen = patcheval.select(SAMPLES, sample=5, seed=3)
+        languages = [s["programming_language"] for s in chosen]
+        self.assertEqual((languages.count("Go"), languages.count("JavaScript"), languages.count("Python")), (3, 2, 0))
+        self.assertEqual(chosen, patcheval.select(SAMPLES, sample=5, seed=3))
+        with self.assertRaises(ValueError):
+            patcheval.select(SAMPLES, ids=["CVE-1999-0001"])
+
+    def test_prepare_script_looks_for_the_repository_like_the_official_runner(self):
+        script = patcheval.prepare_script(patcheval.task(SAMPLES[1]))
+        self.assertIn("/workspace/Proj1/.git", script)
+        self.assertIn("/workspace/proj1/.git", script)
+        self.assertIn("tar --exclude=./.git --exclude=node_modules", script)
+        self.assertEqual(patcheval.workdir_script({"workdir": "/workspace/Proj1/"}),
+                         "test -d /workspace/Proj1/.git && echo /workspace/Proj1")
+        self.assertIn("'/workspace/a b'", patcheval.workdir_script({"workdir": "/workspace/a b"}))
+
+    def test_grading_matches_the_official_evaluator(self):
+        path, content = patcheval.evaluation_input({}, "diff")
+        self.assertEqual((path, content), ("/workspace/fix.patch", "diff\n"))
+        self.assertEqual(patcheval.evaluate_script({}), "timeout 600 bash -lc 'cd /workspace && bash fix-run.sh'")
+        self.assertEqual(patcheval.classify(True, "", "Go"), "Repair Success")
+        self.assertEqual(patcheval.classify(False, "error: patch does not apply", "Go"), "apply_fail")
+        self.assertEqual(patcheval.classify(False, "main.go:3:1: undefined: x", "Go"), "compilation_fail")
+        self.assertEqual(patcheval.classify(False, "main.go:3:1: x\npanic: boom", "Go"), "validation_fail")
+        self.assertEqual(patcheval.classify(False, "SyntaxError: bad", "Python"), "compilation_fail")
+        self.assertEqual(patcheval.classify(False, "AssertionError", "JavaScript"), "validation_fail")
+
+
+VUL4J_CSV = (
+    "no,vul_id,cve_id,cwe_id,cwe_name,repo_slug,human_patch,failing_tests,warning\n"
+    "1,VUL4J-10,CVE-2013-2186,CWE-20,Improper Input Validation,apache/commons-fileupload,https://x/commit/1,"
+    "\"a.B#t1,a.B#t2\",\n"
+    "80,VUL4J-80-S,CVE-2020-1,CWE-79,XSS,acme/web,https://x/commit/2,,W@a.B#c\n")
+
+
+class Vul4JTests(unittest.TestCase):
+    def test_only_entries_with_pov_tests_are_used(self):
+        rows = vul4j.parse_dataset(VUL4J_CSV)
+        self.assertEqual([r["vul_id"] for r in vul4j.select(rows)], ["VUL4J-10"])
+        with self.assertRaises(ValueError):
+            vul4j.select(rows, ids=["VUL4J-80-S"])
+
+    def test_task_states_the_finding_and_failing_tests_but_not_the_fix(self):
+        task = vul4j.task(vul4j.parse_dataset(VUL4J_CSV)[0])
+        self.assertIn("CVE-2013-2186 (CWE-20: Improper Input Validation)", task["goal"])
+        self.assertIn("- a.B#t1\n- a.B#t2", task["evidence"])
+        self.assertNotIn("commit", json.dumps(task))
+        self.assertIn("--exclude=./VUL4J", vul4j.prepare_script(task))
+
+    def test_reading_vul4j_evaluate_output(self):
+        self.assertEqual(vul4j.read_result(json.dumps([{"status": "PASSING", "candidates": []}])), (True, "PASSING"))
+        failing = [{"status": "FAILING", "candidates": [{"status": "COMPILATION_ERROR"}]}]
+        self.assertEqual(vul4j.read_result(json.dumps(failing)), (False, "COMPILATION_ERROR"))
+        path, payload = vul4j.evaluation_input({"id": "VUL4J-10"}, "d\n")
+        self.assertTrue(path.endswith("/VUL4J-10/candidates.json"))
+        self.assertEqual(json.loads(payload), [{"vul_id": "VUL4J-10", "candidates": [{"name": "kido", "diff": "d\n"}]}])
+
+
+class FakeBackend:
+    """Prepare hands out a small project; grading passes when the patch uses execFile."""
+
+    def __init__(self, scripts, broken=()):
+        self.scripts = scripts
+        self.broken = set(broken)
+        self.graded = {}
+
+    def execute(self, image, script, files=None, binary=False, **resources):
+        task_id = image.split(":")[-1]
+        if binary:
+            if task_id in self.broken:
+                return {"code": 1, "stdout": b"", "stderr": "image pull failed", "seconds": 1.0}
+            return {"code": 0, "stdout": tarball({"index.js": VULNERABLE}), "stderr": "", "seconds": 2.0}
+        patch = next(iter((files or {}).values()), "")
+        self.graded[task_id] = patch
+        passed = "execFile" in patch
+        return {"code": 0 if passed else 1, "stdout": "" if passed else "PoC still exploitable", "stderr": "",
+                "seconds": 3.0}
+
+    def run_agent(self, task, data, settings):
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = extract(data, Path(temp) / "repo")
+            record = common.solve(task, workspace, provider=ScriptedProvider(self.scripts[task["id"]]),
+                                  settings=settings)
+        record["usage"]["cost_usd"] = 0.01
+        record["sandbox_usd"] = 0.001
+        return record
+
+
+def pe_task(task_id, language="JavaScript"):
+    return {"benchmark": "patcheval", "id": task_id, "goal": patcheval.GOAL, "evidence": "injection",
+            "language": language, "image": f"ghcr.io/x:{task_id}", "repo": "https://github.com/a/b"}
+
+
+class RunnerTests(unittest.TestCase):
+    def scripts(self):
+        return {"CVE-A": [tool("edit_file", path="index.js", old_text=VULNERABLE, new_text=FIXED), final()],
+                "CVE-B": [final("NO_CHANGE: nothing to do")]}
+
+    def test_run_scores_resumes_and_writes_the_official_submission(self):
+        tasks = [pe_task("CVE-A"), pe_task("CVE-B"), pe_task("CVE-C")]
+        backend = FakeBackend(self.scripts(), broken={"CVE-C"})
+        with tempfile.TemporaryDirectory() as out:
+            summary = run(PatchEvalBench(), tasks, backend, out, settings={"self_review": False}, concurrency=2,
+                          log=lambda *_: None)
+            self.assertEqual((summary["scored"], summary["passed"], summary["errors"]), (2, 1, 1))
+            self.assertEqual(summary["pass_rate"], 0.5)
+            self.assertEqual(summary["pass_rate_all"], round(1 / 3, 4))
+            self.assertEqual(summary["categories"], {"Repair Success": 1, "no_patch": 1})
+            self.assertEqual(summary["error_phases"], {"prepare": 1})
+            self.assertAlmostEqual(summary["model_cost_usd"], 0.02)
+            self.assertNotIn("CVE-B", backend.graded)  # no patch: nothing to grade
+            rows = [json.loads(l) for l in (Path(out) / "patcheval_patches.jsonl").read_text().splitlines()]
+            self.assertEqual([r["cve"] for r in rows], ["CVE-A", "CVE-B"])
+            self.assertIn("execFile", rows[0]["fix_patch"])
+            self.assertEqual(rows[1]["fix_patch"], "")
+            # A second run does only what errored, and only when asked.
+            backend.broken.clear()
+            run(PatchEvalBench(), tasks, backend, out, settings={"self_review": False}, log=lambda *_: None)
+            self.assertEqual(len(load_records(out)), 3)
+            self.assertEqual({r["id"]: r.get("status") for r in load_records(out)}["CVE-C"], "error")
+            backend.scripts["CVE-C"] = self.scripts()["CVE-A"]
+            summary = run(PatchEvalBench(), tasks, backend, out, settings={"self_review": False}, retry_errors=True,
+                          log=lambda *_: None)
+            self.assertEqual((summary["scored"], summary["passed"]), (3, 2))
+
+    def test_spend_cap_stops_new_tasks(self):
+        tasks = [pe_task("CVE-A"), pe_task("CVE-B")]
+        with tempfile.TemporaryDirectory() as out:
+            summary = run(PatchEvalBench(), tasks, FakeBackend(self.scripts()), out, settings={"self_review": False},
+                          concurrency=1, max_cost=0.005, log=lambda *_: None)
+        self.assertEqual(summary["finished"], 1)
+        self.assertEqual(summary["tasks"], 2)
+
+    def test_empty_patch_control_grades_without_a_model(self):
+        backend = FakeBackend({})
+        with tempfile.TemporaryDirectory() as out:
+            summary = run(PatchEvalBench(), [pe_task("CVE-A")], backend, out, control="empty", log=lambda *_: None)
+        self.assertEqual((summary["scored"], summary["passed"]), (1, 0))
+        self.assertEqual(backend.graded["CVE-A"], "\n")
+
+    def test_gold_control_is_refused_where_there_is_no_reference(self):
+        with tempfile.TemporaryDirectory() as out:
+            summary = run(PatchEvalBench(), [pe_task("CVE-A")], FakeBackend({}), out, control="gold",
+                          log=lambda *_: None)
+        self.assertEqual(summary["errors"], 1)
+        self.assertIsNotNone(Vul4JBench().gold_script({"id": "VUL4J-10"}))
+
+
+class CliTests(unittest.TestCase):
+    def test_dry_run_starts_nothing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            dataset = Path(temp) / "patcheval_verified.json"
+            dataset.write_text(json.dumps(SAMPLES), encoding="utf-8")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = cli(["patcheval", "--dataset", str(dataset), "--sample", "4", "--out", str(Path(temp) / "run"),
+                            "--dry-run"])
+            self.assertEqual(code, 0)
+            self.assertFalse((Path(temp) / "run").exists())
+        text = output.getvalue()
+        self.assertIn("4 patcheval task(s)", text)
+        self.assertIn("providers ['deepinfra']", text)
+        self.assertIn("openrouter.ai only", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

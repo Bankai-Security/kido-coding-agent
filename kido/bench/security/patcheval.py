@@ -1,0 +1,151 @@
+"""PatchEval-Verified (github.com/bytedance/PatchEval): 230 CVEs in Go, JavaScript and Python.
+
+Each CVE ships as a Docker image with the vulnerable project under /workspace/<repo> and a validation script,
+/workspace/fix-run.sh, that applies /workspace/fix.patch and runs the proof-of-concept tests. A repair passes
+when that script exits 0. This module follows the official runner (exp_agent/patch_agent_runner.py) and
+evaluator (evaluation/run_evaluation.py):
+
+- the agent is told only the CVE description, as in the official prompt. The CWE, the vulnerable function and
+  the fix stay hidden;
+- the work directory is found the same way;
+- grading writes the patch, with a trailing newline, to /workspace/fix.patch in a fresh container from the
+  untouched image and runs ``cd /workspace && bash fix-run.sh`` under a 600 second timeout;
+- failures are classified with the official rules.
+"""
+
+import json
+import random
+import re
+import shlex
+from collections import defaultdict
+from pathlib import Path
+
+NAME = "patcheval"
+EVAL_TIMEOUT = 600
+
+GOAL = ("Fix the security vulnerability in this repository that the evidence describes (a CVE advisory). "
+        "Change the vulnerable code so the issue can no longer be exploited, and keep the project's existing "
+        "behaviour otherwise. Do not modify, skip or delete tests.")
+
+
+def load_dataset(path):
+    samples = json.loads(Path(path).read_text(encoding="utf-8"))
+    missing = [s.get("cve_id") for s in samples if not s.get("image_url")]
+    if missing:
+        raise ValueError(f"dataset samples without image_url: {', '.join(map(str, missing[:10]))}")
+    return samples
+
+
+def select(samples, ids=None, sample=None, seed=0, limit=None):
+    """Pick tasks: named CVEs, or a sample stratified by language (fixed seed), or the first ``limit``."""
+    if ids:
+        wanted = {i.upper() for i in ids}
+        chosen = [s for s in samples if s["cve_id"].upper() in wanted]
+        unknown = wanted - {s["cve_id"].upper() for s in chosen}
+        if unknown:
+            raise ValueError(f"Unknown CVE(s): {', '.join(sorted(unknown))}")
+        return chosen
+    if sample:
+        return stratified(samples, sample, seed, key=lambda s: s["programming_language"])
+    return samples[:limit] if limit else list(samples)
+
+
+def stratified(items, count, seed, key):
+    """``count`` items spread over the groups of ``key`` in proportion to their size, reproducibly."""
+    rng = random.Random(seed)
+    groups = defaultdict(list)
+    for item in items:
+        groups[key(item)].append(item)
+    names = sorted(groups)
+    for name in names:
+        rng.shuffle(groups[name])
+    total = len(items)
+    quota = {name: count * len(groups[name]) // total for name in names}
+    # Hand out what rounding down left: largest remainder first, then the larger group.
+    leftovers = sorted(names, key=lambda n: (-(count * len(groups[n]) % total), -len(groups[n]), n))
+    for name in leftovers[:count - sum(quota.values())]:
+        quota[name] += 1
+    chosen = [item for name in names for item in groups[name][:quota[name]]]
+    return sorted(chosen, key=lambda item: items.index(item))
+
+
+def task(sample):
+    return {"benchmark": NAME, "id": sample["cve_id"], "goal": GOAL,
+            "evidence": str(sample.get("cve_description") or "").strip(),
+            "language": sample["programming_language"], "image": sample["image_url"],
+            "repo": sample.get("repo"), "workdir": sample.get("workdir")}
+
+
+def repo_basename(repo_url):
+    name = str(repo_url or "").rstrip("/").split("/")[-1]
+    return name[:-4] if name.endswith(".git") else name
+
+
+def workdir_script(task):
+    """Bash that prints the project's work directory inside the image, found as the official runner does."""
+    hint = str(task.get("workdir") or "").rstrip("/")
+    if hint:
+        return f"test -d {shlex.quote(hint)}/.git && echo {shlex.quote(hint)}"
+    name = repo_basename(task.get("repo"))
+    candidates = [f"/workspace/{name}"] if name else []
+    if name and name.lower() != name:
+        candidates.append(f"/workspace/{name.lower()}")
+    lines = [f"if test -d {shlex.quote(c)}/.git; then echo {shlex.quote(c)}; exit 0; fi" for c in candidates]
+    lines.append("if test -d /workspace/.git; then echo /workspace; exit 0; fi")
+    if name:
+        lines.append(f"echo 'no git work directory for {name} in the image' >&2; exit 3")
+    else:
+        lines.append("found=$(find /workspace -mindepth 2 -maxdepth 3 -type d -name .git 2>/dev/null | head -n 2)")
+        lines.append('if [ "$(printf "%s\\n" "$found" | grep -c .)" = 1 ]; then echo "${found%/.git}"; '
+                     'else echo /workspace; fi')
+    return "\n".join(lines)
+
+
+def prepare_script(task):
+    """Bash: find the work directory and write the project (no .git, no installed node_modules) as a gzipped
+    tar to stdout."""
+    body = "\n".join("  " + line for line in workdir_script(task).splitlines())
+    return (f"find_workdir() {{\n{body}\n}}\n"
+            "W=$(find_workdir) || exit 3\n"
+            'echo "work directory: $W" >&2\n'
+            'cd "$W" && tar --exclude=./.git --exclude=node_modules -czf - .')
+
+
+def evaluation_input(task, patch):
+    """``(path, content)``: the patch as the official evaluator mounts it, always ending in a newline."""
+    return "/workspace/fix.patch", patch if patch.endswith("\n") else patch + "\n"
+
+
+def evaluate_script(task):
+    return f"timeout {EVAL_TIMEOUT} bash -lc 'cd /workspace && bash fix-run.sh'"
+
+
+def classify(passed, log, language):
+    """The official failure categories (evaluation/run_evaluation.py, Evaluation._error_type)."""
+    if passed:
+        return "Repair Success"
+    if "patch does not apply" in log:
+        return "apply_fail"
+    if language in {"Python", "JavaScript"}:
+        markers = ("SyntaxError", "IndentationError") if language == "Python" else ("SyntaxError", "TypeError")
+        return "compilation_fail" if any(m in log for m in markers) else "validation_fail"
+    if language == "Go":
+        compiled = re.search(r"^.*\.go:\d+:\d+: ", log, re.MULTILINE) and not re.search(r"panic:", log)
+        return "compilation_fail" if compiled else "validation_fail"
+    return "validation_fail"
+
+
+def submission(records, tasks_by_id):
+    """Rows for the official evaluator (``run_evaluation.py --patch_file``): one per CVE, empty patch allowed."""
+    rows = []
+    for record in records:
+        info = tasks_by_id.get(record["id"], {})
+        rows.append({"cve": record["id"], "language": info.get("language"), "fix_patch": record.get("patch") or "",
+                     "image_url": info.get("image")})
+    return rows
+
+
+def write_submission(path, rows):
+    with open(path, "w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")

@@ -1,0 +1,130 @@
+"""Shared pieces of the external security benchmarks: the workspace Kido sees, the model it uses, one run.
+
+Kido must not be able to read the reference fix. Benchmark checkouts often carry it: Vul4J commits the human
+patch on top of the vulnerable version, and a full clone of a PatchEval project has the fixing commit in its
+history. So Kido never works in the benchmark's own checkout. It gets a copy of the files with a fresh Git
+repository holding one commit, the vulnerable baseline, and its patch is the diff against that commit.
+"""
+
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+from kido.providers.openai_compatible import OpenAICompatibleProvider
+
+OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1"
+DEFAULT_MODEL = "deepseek/deepseek-v4-flash-0731"
+DEFAULT_PROVIDER_ORDER = ("deepinfra",)
+
+# The headless defaults, with the token cap lowered so one task cannot cost more than a few cents.
+DEFAULT_BUDGET = {"max_total_tokens": 300000}
+
+# A patch is submitted only when Kido would have shipped it: the run completed, or completed with a
+# pipeline change proposed for review. Runs that ran out of budget, gave up, or were stopped by the
+# test-integrity guard submit nothing. --submit-any-diff submits whatever is on disk instead.
+SUBMIT_STATUSES = {"completed", "escalated"}
+
+RESULT_MARKER = "KIDO_SECURITY_RESULT "
+
+
+def _git(workspace, *args, check=True):
+    return subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", *args],
+                          cwd=workspace, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          check=check)
+
+
+def init_baseline(workspace):
+    """Replace any Git history in ``workspace`` with one commit of the files as they are now."""
+    workspace = Path(workspace)
+    git_dir = workspace / ".git"
+    if git_dir.is_dir():
+        shutil.rmtree(git_dir, onerror=_force_remove)
+    elif git_dir.exists():
+        git_dir.unlink()  # a worktree or submodule pointer file
+    _git(workspace, "init", "-q")
+    _git(workspace, "config", "user.name", "kido-bench")
+    _git(workspace, "config", "user.email", "kido-bench@localhost")
+    _git(workspace, "config", "core.autocrlf", "false")
+    # -f: files the project's .gitignore lists are part of the baseline too, so an edit to one shows in the diff.
+    _git(workspace, "add", "-A", "-f")
+    _git(workspace, "commit", "-q", "--no-verify", "--allow-empty", "-m", "baseline")
+
+
+def workspace_diff(workspace):
+    """Unified diff (a/ b/ paths) of everything changed since the baseline commit, as ``git apply`` wants it."""
+    _git(workspace, "add", "-A", "-f")
+    diff = _git(workspace, "diff", "--cached", "--no-color", "--no-ext-diff", "HEAD").stdout
+    return diff if not diff or diff.endswith("\n") else diff + "\n"
+
+
+def _force_remove(function, path, _info):
+    os.chmod(path, 0o700)  # Git marks pack files read-only, which Windows refuses to delete.
+    function(path)
+
+
+class OpenRouterProvider(OpenAICompatibleProvider):
+    """OpenRouter with the request pinned to named providers.
+
+    Unpinned, OpenRouter spreads requests over every provider that serves the model, so one run can mix
+    prices and quantizations. ``order`` with ``allow_fallbacks=False`` keeps every request on the same host.
+    """
+
+    def __init__(self, model, api_key, order=DEFAULT_PROVIDER_ORDER, allow_fallbacks=False, **kwargs):
+        super().__init__(OPENROUTER_ENDPOINT, model, api_key=api_key, stream_usage=True, **kwargs)
+        self.routing = {"order": list(order), "allow_fallbacks": bool(allow_fallbacks)} if order else None
+        self.native_default = True
+
+    def _payload(self, messages, stream, **extra):
+        payload = super()._payload(messages, stream, **extra)
+        if self.routing:
+            payload["provider"] = dict(self.routing)
+        return payload
+
+
+def provider_from_env(settings=None):
+    """The model provider for one run, from ``settings`` and the environment (the key never leaves it)."""
+    settings = settings or {}
+    api_key = os.getenv("KIDO_API_KEY") or os.getenv("OPENROUTER_API_KEY")
+    if not api_key:
+        raise RuntimeError("Set KIDO_API_KEY (or OPENROUTER_API_KEY) to an OpenRouter key")
+    order = settings.get("provider_order")
+    return OpenRouterProvider(settings.get("model") or DEFAULT_MODEL, api_key,
+                              order=DEFAULT_PROVIDER_ORDER if order is None else tuple(order),
+                              allow_fallbacks=settings.get("allow_fallbacks", False),
+                              timeout=int(settings.get("timeout", 300)),
+                              reasoning_effort=settings.get("reasoning_effort") or None)
+
+
+def solve(task, workspace, provider=None, settings=None, on_event=None):
+    """Run Kido on one benchmark task in ``workspace`` and return a JSON-ready record.
+
+    ``task`` holds ``id``, ``goal`` and ``evidence``. ``settings`` may hold ``budget``, ``policy``,
+    ``self_review``, ``submit_any_diff`` and the provider settings of ``provider_from_env``.
+    """
+    from kido.api import run_task
+
+    settings = settings or {}
+    workspace = Path(workspace)
+    init_baseline(workspace)
+    provider = provider or provider_from_env(settings)
+    started = time.monotonic()
+    result = run_task(workspace, task["goal"], evidence=task.get("evidence"),
+                      policy=settings.get("policy", "remediation"), provider=provider,
+                      budget={**DEFAULT_BUDGET, **(settings.get("budget") or {})},
+                      self_review=settings.get("self_review", True),
+                      lookup_client=False,  # no advisory lookups: they could point at the upstream fix
+                      on_event=on_event)
+    seconds = round(time.monotonic() - started, 2)
+    diff = workspace_diff(workspace)
+    submitted = bool(diff) and (settings.get("submit_any_diff") or result.status in SUBMIT_STATUSES)
+    return {"id": task["id"], "status": result.status, "summary": (result.summary or "")[:4000],
+            "steps": result.steps, "usage": result.usage, "agent_seconds": seconds,
+            "review": (result.review or {}).get("verdict"),
+            "review_issues": (result.review or {}).get("issues") or [],
+            "violations": [str(v) for v in result.violations],
+            "escalation": ({"path": result.escalation.get("path"), "reason": result.escalation.get("reason")}
+                           if result.escalation else None),
+            "changed_paths": [c["path"] for c in result.changed_files],
+            "diff": diff, "patch": diff if submitted else ""}
