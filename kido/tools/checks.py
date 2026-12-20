@@ -4,7 +4,9 @@ A regression test lives in the project's suite and is graded by nobody but Kido.
 agent writes to show the problem from outside: a reproduction that fails while the problem exists and passes
 once it is fixed, or, for a security fix, a bypass check that tries variants of the attack (other encodings,
 paths and payloads) the fix must also stop. Each check is run with the fix and with the non-test changes
-undone, like verify_regression_test.
+undone, like verify_regression_test, and is saved only if it fails without the fix and passes with it. For a
+bypass check that proves it attacks the actual problem: a check that only looks for one fix's error message
+would pass on the original code no more than it passes on another, correct fix, and it would sink that fix.
 
 The point is several attempts: every attempt's checks are run against every other attempt's fix (see
 ``kido.api.pooled_tests``). A fix that another attempt's bypass check gets through ranks below the fixes it
@@ -38,7 +40,8 @@ class AddCheckTool(BaseTool):
     description = ("Save a standalone check script that judges a fix (it stays outside the repository). kind "
                    "'reproduction': fails while the problem exists, passes once fixed. kind 'bypass' (security "
                    "fixes): tries variants of the attack your fix must also stop, and passes only if all are "
-                   "stopped. script: the file's content; run: the command, with {script} where its path goes "
+                   "stopped. Both kinds must fail without your fix, so test what the attack achieves (for example that "
+                   "no file outside the base directory was read), never the wording of an error. script: the file's content; run: the command, with {script} where its path goes "
                    "(e.g. 'python {script}'), run from the project root; filename: e.g. repro.py. It runs with "
                    "your fix and with your changes undone. Checks from other attempts judge your fix too")
     parameters = {"type": "object", "properties": {
@@ -79,15 +82,17 @@ class AddCheckTool(BaseTool):
             return {"status": "failed", "error": f"The check did not run without the fix: {error}"}
         passes_with = with_fix["exit_code"] == 0 and not with_fix.get("timed_out")
         fails_without = without_fix["exit_code"] != 0 and not without_fix.get("timed_out")
+        verified = passes_with and fails_without
         if kind == "reproduction":
-            verified = passes_with and fails_without
             verdict = ("It fails without your fix and passes with it." if verified else
                        "It does not pass with your fix." if not passes_with else
                        "It passes without your fix too, so it does not reproduce the problem.")
         else:
-            verified = passes_with
-            verdict = ("Every variant it tries is stopped by your fix." if verified else
-                       "A variant gets through your fix: extend the fix, then save the check again.")
+            verdict = ("It gets through the original code, and your fix stops every variant it tries." if verified else
+                       "A variant gets through your fix: extend the fix, then save the check again." if not passes_with
+                       else "It passes on the original code too, so it does not show the attack working. Make it "
+                            "check what the attack achieves (the file read, the command run, the query changed), "
+                            "not the wording of an error.")
         entry = {"kind": kind, "command": command, "verified": verified, "exit_with_fix": with_fix["exit_code"],
                  "exit_without_fix": without_fix["exit_code"]}
         if verified:

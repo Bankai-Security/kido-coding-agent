@@ -44,7 +44,7 @@ def history_budget(context_tokens, fallback):
 
 NOTES_TOOL = "update_notes"
 # Tools whose arguments carry file content. Once the edit is old, the file itself holds the result.
-SHRINK_TOOLS = {"create_file", "edit_file", "apply_patch", "propose_pipeline_change"}
+SHRINK_TOOLS = {"create_file", "edit_file", "apply_patch", "propose_pipeline_change", "replace_symbol"}
 SHRINK_MIN_CHARS = 400
 
 
@@ -427,11 +427,12 @@ SUSPECT_LIMIT = 8
 OUTLINE_FILES = 6
 
 
-def build_repo_brief(workspace, index, goal="", evidence="", budget=4000, task_type=None):
+def build_repo_brief(workspace, index, goal="", evidence="", budget=4000, task_type=None, narrow=None):
     """One bounded overview of layout, dependencies and CI, tuned to the task.
 
     For a typed task (``security_fix``, ``bug_fix``, ``feature``) it leads with ranked suspect locations and an
-    outline of the files they are in, and asks the model to choose one before editing."""
+    outline of the files they are in, and asks the model to choose one before editing. ``narrow(ranked,
+    outline)`` may return a model's reading of those suspects (see ``kido.agent.narrow``), added as leads."""
     sections = []
     try:
         languages = index.db.execute(
@@ -475,6 +476,16 @@ def build_repo_brief(workspace, index, goal="", evidence="", budget=4000, task_t
         if outline:
             sections.append("Outline of those files (symbols with line spans; get_symbol_definition reads one):\n"
                             + "\n".join(outline))
+        narrowed = []
+        if narrow is not None and ranked:
+            try:
+                narrowed = narrow(ranked, outline) or []
+            except Exception:
+                narrowed = []
+        if narrowed:
+            sections.insert(len(sections) - (2 if outline else 1),
+                            "A first reading of the suspects (one model call over their code, before any "
+                            "investigation; leads to confirm by reading, not findings):\n" + "\n".join(narrowed))
     elif repair:
         locations = source_locations(index, evidence)
         if locations:

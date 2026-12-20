@@ -123,7 +123,8 @@ _PROTOCOL = AUTONOMOUS_SYSTEM_PROMPT[AUTONOMOUS_SYSTEM_PROMPT.index(JSON_PROTOCO
 
 _HOW_YOU_WORK = """How you work:
 - Inspect the workspace with the read, search, symbol and navigation tools before editing.
-- Make the smallest correct change with edit_file, apply_patch, create_file or delete_file.
+- Make the smallest correct change with edit_file, apply_patch, create_file or delete_file. To rewrite a
+  whole function, method or class, replace_symbol takes its name and the new definition.
   Changes are applied immediately under a policy; a rejected or failed tool result is not success.
 - You cannot run commands. CI, deployment and verification run after you finish, and their
   results come back to you in a later attempt as evidence.

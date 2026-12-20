@@ -64,7 +64,7 @@ class TaskTypeTests(unittest.TestCase):
             (Path(temp) / "app.py").write_text("def parse(v):\n    return v.strip()\n")
             provider = ScriptedProvider([final("NO_CHANGE: nothing to do")])
             run_task(temp, "Fix parse", evidence="parse crashes on None", provider=provider, lookup_client=False,
-                     self_review=False, task_type="bug_fix")
+                     self_review=False, task_type="bug_fix", narrow=False)
             system, user = provider.requests[0][0]["content"], provider.requests[0][-1]["content"]
         self.assertIn("resolving an issue", system)
         self.assertIn("Suspect locations", user)
@@ -193,6 +193,35 @@ class LocalizationTests(unittest.TestCase):
         self.assertIn("Outline of those files", brief)
         self.assertTrue(outline[0].startswith("app/parse.py: class Parser L1"), outline)
         self.assertNotIn("Suspect locations", plain)  # remediation keeps its brief
+
+    def test_one_call_narrows_the_suspects_into_checked_leads(self):
+        from kido.agent.narrow import narrow, parse_locations
+
+        reply = json.dumps({"locations": [
+            {"path": "server/download.go", "symbol": "Download", "lines": "3-6", "why": "joins an unchecked name"},
+            {"path": "server/missing.go", "lines": "1", "why": "not a file"},
+            {"path": "server/health.go", "lines": "999", "why": "past the end"}]})
+        with tempfile.TemporaryDirectory() as temp:
+            agent = self.index(temp)
+            agent.provider = ScriptedProvider([reply])
+            agent.task_type, agent.narrow_suspects = "security_fix", True
+            evidence = "Path traversal (CWE-22) in the download handler lets a name escape the base directory"
+            try:
+                brief = build_repo_brief(agent.registry.workspace, agent.registry.index, "Fix it", evidence,
+                                         budget=7000, task_type="security_fix", narrow=agent._narrow("Fix it", evidence))
+                self.assertEqual(parse_locations("no json", agent.registry.index), [])
+                self.assertEqual(narrow(agent, "Fix it", evidence, [], []), [])  # nothing to narrow: no call
+            finally:
+                agent.close()
+        self.assertIn("A first reading of the suspects", brief)
+        self.assertIn("1. server/download.go:3-6 Download (joins an unchecked name)", brief)
+        self.assertNotIn("missing.go", brief)
+        self.assertNotIn("health.go:999", brief)
+        self.assertLess(brief.index("A first reading"), brief.index("Outline of those files"))
+        request = agent.provider.requests[0]
+        self.assertIn("filepath.Join(base, name)", request[1]["content"])
+        self.assertEqual(agent.usage["narrowing_calls"], 1)
+        self.assertEqual(len(agent.provider.requests), 1)
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from kido.api import run_task
-from kido.bench.security import common, patcheval
+from kido.bench.security import common, patcheval, vul4j
 from kido.bench.security.__main__ import main as cli, effective_budget, settings_from, build_parser
 from kido.bench.security.runner import check_resume_settings
 from kido.bench.security.environment import RESTART_NOTE, TaskEnvironment, command_script, sync_archive, truncate
@@ -147,6 +147,17 @@ class WorkerSyncTests(unittest.TestCase):
         self.assertIn("verify_regression_test", provider.requests[-1][-1]["content"])
 
 
+def _tarball(files):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        for name, text in files.items():
+            data = text.encode()
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
 class FakeSandbox:
     def __init__(self):
         self.alive = True
@@ -218,9 +229,45 @@ class TaskEnvironmentTests(unittest.TestCase):
         environment.close()
         self.assertEqual(len(costs), 2)
 
-    def test_vul4j_is_refused(self):
+    def test_each_attempt_gets_its_own_container(self):
+        from kido.bench.security.environment import EnvironmentPool
+        backend, costs = FakeBackend(), []
+        pool = EnvironmentPool(backend, self.TASK, costs)
+        pool.run({"command": "ls", "files": {}})
+        pool.run({"command": "ls", "files": {}, "env": 2})
+        pool.run({"command": "ls", "files": {}, "env": 2})
+        self.assertEqual(len(backend.sandboxes), 2)
+        self.assertEqual(pool.commands, 3)
+        self.assertIn("error", pool.run({"command": "ls", "env": "x"}))
+        pool.close()
+        self.assertEqual(len(costs), 2)
+
+    def test_vul4j_needs_the_project(self):
         with self.assertRaises(ValueError):
             TaskEnvironment(FakeBackend(), {"benchmark": "vul4j"}, [])
+
+    def test_vul4j_resolves_dependencies_once_then_runs_offline(self):
+        source = _tarball({"./pom.xml": "<project><properties><maven.compiler.source>11</maven.compiler.source>"
+                                        "</properties></project>", "./src/main/java/A.java": "class A {}"})
+        backend, costs = FakeBackend(), []
+        executed = []
+        backend.execute = lambda image, script, **options: executed.append((image, script, options)) or {
+            "code": 0, "stdout": b"CACHE", "stderr": "", "seconds": 60}
+        environment = TaskEnvironment(backend, {"benchmark": "vul4j", "id": "VUL4J-1"}, costs, source=source)
+        environment.run({"command": "mvn -o test", "files": {}})
+        image, script, options = executed[0]
+        self.assertEqual(image, "maven:3.9-eclipse-temurin-11")
+        self.assertIn("dependency:go-offline", script)
+        self.assertEqual(options["domains"], vul4j.REPOSITORY_DOMAINS)
+        self.assertEqual(backend.sandboxes[0], {"image": "maven:3.9-eclipse-temurin-11", "network": False,
+                                                "idle_timeout": 900})
+        self.assertEqual([path for path, _ in backend.writes], ["/tmp/project.tgz", "/tmp/dependencies.tgz"])
+        self.assertIn("<offline>true</offline>", backend.scripts[0])
+        backend.current.alive = False  # a restart reuses the cache
+        environment.run({"command": "ls", "files": {}})
+        self.assertEqual(len(executed), 1)
+        environment.close()
+        self.assertEqual(len(costs), 3)  # the dependency build and two command containers
 
     def test_sync_archive_and_output(self):
         archive, deleted = sync_archive({"src/a.py": base64.b64encode(b"x").decode(), "gone.py": None})
@@ -277,22 +324,20 @@ class TaskEnvironmentTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
-    def test_commands_flag_budget_and_vul4j_refusal(self):
+    def test_commands_flag_and_budget(self):
         args = build_parser().parse_args(["patcheval", "--dataset", "d.json", "--out", "o", "--commands"])
         settings = settings_from(args)
         self.assertTrue(settings["commands"])
         self.assertEqual(settings["budget"], {})  # solve picks COMMAND_BUDGET
         args = build_parser().parse_args(["patcheval", "--dataset", "d.json", "--out", "o", "--max-steps", "7"])
         self.assertEqual(settings_from(args)["budget"], {"max_steps": 7})
-        with self.assertRaises(SystemExit) as stopped:
-            cli(["vul4j", "--out", "o", "--commands", "--dataset", "x.csv"])
-        self.assertIn("PatchEval and SWE-bench only", str(stopped.exception))
 
     def test_commands_are_on_by_default_where_the_benchmark_supports_them(self):
         parse = build_parser().parse_args
         self.assertTrue(settings_from(parse(["patcheval", "--dataset", "d.json", "--out", "o"]))["commands"])
         self.assertTrue(settings_from(parse(["swebench", "--out", "o"]))["commands"])
-        self.assertFalse(settings_from(parse(["vul4j", "--out", "o"]))["commands"])
+        self.assertTrue(settings_from(parse(["vul4j", "--out", "o"]))["commands"])
+        self.assertFalse(settings_from(parse(["vul4j", "--out", "o", "--no-commands"]))["commands"])
         blind = parse(["patcheval", "--dataset", "d.json", "--out", "o", "--no-commands"])
         self.assertFalse(settings_from(blind)["commands"])
         self.assertEqual(effective_budget(blind), common.DEFAULT_BUDGET)

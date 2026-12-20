@@ -19,8 +19,9 @@ from kido.bench.security.runner import BENCHES, format_summary, report, run
 
 # Benchmarks whose tasks can run Kido's commands in a network-less copy of the task container. They get
 # run_command unless --no-commands: reproducing the problem and checking the fix is most of what makes a
-# patch right. A Vul4J container needs the network to fetch the project's dependencies.
-COMMAND_BENCHES = {"patcheval", "swebench"}
+# patch right. A Vul4J project's dependencies are resolved first, in a container that can reach only the
+# package repositories, and copied in (see vul4j.dependencies_script).
+COMMAND_BENCHES = {"patcheval", "swebench", "vul4j"}
 # Attempts per task when Kido can run commands: two, so each attempt's reproduction and bypass checks judge the
 # other's fix. Without commands there is nothing to judge attempts by but Kido's own review, so one.
 COMMAND_ATTEMPTS = 2
@@ -35,6 +36,10 @@ def _add_run_arguments(parser):
     pick.add_argument("--sample", type=int, help="Random sample of this size (PatchEval: stratified by language; SWE-bench: by repository)")
     pick.add_argument("--seed", type=int, default=0, help="Seed for --sample (default 0)")
     pick.add_argument("--limit", type=int, help="Only the first N tasks")
+    pick.add_argument("--lessons-from", metavar="DIR",
+                      help="Give each task the lessons Kido recorded in an earlier run (its directory) on the same "
+                           "repository, or on the same vulnerability class elsewhere. That run must share no task "
+                           "with this one. Without it, every task starts with no memory")
     pick.add_argument("--eval", action="store_true",
                       help=f"The fixed evaluation set: {EVAL_SAMPLE} tasks sampled with --seed (default 0), unless "
                            "--ids or --sample is given. Use the same seed to compare runs")
@@ -48,6 +53,10 @@ def _add_run_arguments(parser):
     model.add_argument("--planner-model", help="Optional OpenRouter model that plans each task's first steps (no edits) "
                                                "and writes the plan into the notes; --model carries it out")
     model.add_argument("--planner-provider-order", default="", help="Optional provider order for the planner")
+    model.add_argument("--parallel-attempts", action=argparse.BooleanOptionalAction, default=True,
+                       help="Run a task's attempts at the same time, each in its own copy of the project and its own "
+                            "command container (default); --no-parallel-attempts runs them one after another, each "
+                            "told why the earlier ones were discarded")
     model.add_argument("--attempt-models", default="",
                        help="Comma-separated OpenRouter models for successive attempts (attempt N uses the Nth, "
                             "cycling), so attempts differ in model. Default: --model for every attempt")
@@ -64,8 +73,9 @@ def _add_run_arguments(parser):
                             f"commands, {common.DEFAULT_BUDGET['max_steps']} without)")
     model.add_argument("--commands", action=argparse.BooleanOptionalAction, default=None,
                        help="Give Kido run_command: shell commands in a network-less copy of the task's container, "
-                            "with the grading files and Git history removed. On by default for PatchEval and "
-                            "SWE-bench; --no-commands patches without running anything. Not available for Vul4J")
+                            "with the grading files and Git history removed (Vul4J: the project in its JDK image, with "
+                            "its dependencies fetched beforehand). On by default; --no-commands patches without "
+                            "running anything")
     model.add_argument("--attempts", type=int,
                        help="Up to this many independent fixes per task, keeping the best by Kido's own checks "
                             "(never the grader). Stops early when one passes them all. Multiplies cost (default "
@@ -88,7 +98,7 @@ def _add_run_arguments(parser):
                        help="Run Kido in this process instead of a Modal container (needs KIDO_API_KEY here)")
     infra.add_argument("--agent-timeout", type=int,
                        help="Agent container lifetime, seconds (default 3600 with commands, 1800 without; "
-                            "times --attempts)")
+                            "times --attempts, or plus 1800 when they run at the same time)")
     infra.add_argument("--no-egress-lock", action="store_true",
                        help="Let the agent container reach any host (default: only openrouter.ai)")
     infra.add_argument("--app", default="kido-security-bench", help="Modal app name")
@@ -154,6 +164,7 @@ def settings_from(args):
             "planner_model": getattr(args, "planner_model", None),
             "planner_provider_order": _order(getattr(args, "planner_provider_order", "")),
             "attempt_models": _order(getattr(args, "attempt_models", "")),
+            "parallel_attempts": bool(getattr(args, "parallel_attempts", True)) and attempts_for(args) > 1,
             "budget": {key: value for key, value in (("max_total_tokens", args.max_total_tokens),
                                                      ("max_steps", args.max_steps)) if value is not None}}
 
@@ -165,8 +176,20 @@ def effective_budget(args):
 def make_backend(args):
     from kido.bench.security.modal_backend import ModalBackend
     return ModalBackend(app_name=args.app, secret_name=args.secret, local_agent=args.local_agent,
-                        agent_timeout=args.agent_timeout or (3600 if commands_enabled(args) else 1800) * attempts_for(args),
+                        agent_timeout=args.agent_timeout or agent_seconds(args),
+                        agent_memory=2048 * (attempts_for(args) if parallel(args) else 1),
                         egress_lock=not args.no_egress_lock)
+
+
+def parallel(args):
+    return bool(getattr(args, "parallel_attempts", True)) and attempts_for(args) > 1
+
+
+def agent_seconds(args):
+    """The agent container's lifetime: one attempt's time when attempts run at once (plus room for the
+    cross-checks and shrinking), else every attempt's in turn."""
+    base = 3600 if commands_enabled(args) else 1800
+    return base + 1800 if parallel(args) else base * attempts_for(args)
 
 
 def load_tasks(args, backend_factory):
@@ -220,11 +243,16 @@ def main(argv=None):
             backend.append(make_backend(args))
         return backend[0]
 
-    if args.commands and args.command not in COMMAND_BENCHES:
-        raise SystemExit("--commands supports PatchEval and SWE-bench only: a Vul4J container needs the network to "
-                         "fetch the project's dependencies, and with it a command could fetch the fixed release")
     tasks = load_tasks(args, backend_factory)
     settings = settings_from(args)
+    if getattr(args, "lessons_from", None):
+        from kido.bench.security import learned
+        try:
+            with_lessons = learned.attach(tasks, learned.load(args.lessons_from))
+        except ValueError as error:
+            raise SystemExit(str(error))
+        settings["lessons_from"] = str(args.lessons_from)
+        print(f"lessons from {args.lessons_from}: {with_lessons} of {len(tasks)} task(s) get some")
     max_cost = args.max_cost or None
     if args.dry_run:
         print(f"{len(tasks)} {args.command} task(s): {', '.join(t['id'] for t in tasks)}")
@@ -246,8 +274,9 @@ def main(argv=None):
             attempts = attempts_for(args)
             if attempts > 1:
                 models = settings["attempt_models"]
-                print(f"attempts: up to {attempts} per task, each with the budget above; cost can grow "
-                      f"up to {attempts}x" + (f"; models {', '.join(models)} in turn" if models else ""))
+                print(f"attempts: up to {attempts} per task" + (" at the same time" if parallel(args) else "")
+                      + f", each with the budget above; cost can grow up to {attempts}x"
+                      + (f"; models {', '.join(models)} in turn" if models else ""))
             if settings["planner_model"]:
                 print(f"planner {settings['planner_model']}: plans the first steps of each task")
         if args.max_modal_cost:

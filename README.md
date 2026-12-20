@@ -145,11 +145,34 @@ system.
 - **Checks that judge attempts:** with several attempts and commands, each attempt is asked to save its
   reproduction with `add_check(kind="reproduction")`: a script, kept outside the repository, that fails while
   the problem exists and passes with the fix. `security_fix` attempts also save a bypass check
-  (`kind="bypass"`) that tries variants of the attack (other encodings, paths, payloads). Every attempt's
+  (`kind="bypass"`) that tries variants of the attack (other encodings, paths, payloads). Both kinds are saved
+  only if they fail on the original code and pass with the fix, so a bypass check shows the attack working
+  rather than one fix's error message, which would sink a correct fix that rejects the input differently. Every attempt's
   checks run against every other attempt's fix: reproductions count with the regression tests, and a fix that
   another attempt's bypass check gets through ranks below every fix it does not (`bypassed` in
   `result.attempts`). `run_task(attempt_providers=[...])` gives attempts different models, so they do not all
   fail the same way.
+- **Parallel attempts:** `run_task(parallel_attempts=True)` runs the attempts at the same time, each in a
+  temporary copy of the workspace with its own copies of the providers, so a task takes about as long as one
+  attempt. With commands it needs `executor_factory(copy_path, attempt_number)`: every attempt gets its own
+  command environment, never a shared one. `command_executor` still runs the cross-checks at the end. The
+  trade-off is that no attempt learns from another and none stops early. Off by default; the benchmarks turn it
+  on (`--no-parallel-attempts` for one after another).
+- **Lessons from earlier runs:** every run returns `result.lesson`, built from what happened without a model call:
+  the test and build commands that worked, tools the environment lacks, where the fix went (file and function),
+  the outcome, and whether a test or check proved it. It holds no code. The caller keeps lessons per repository
+  and passes them to later runs on that repository with `run_task(lessons=[...])` (strings work too). They reach
+  the model as untrusted notes to confirm. Kido stores nothing between runs, so lessons cannot move between
+  repositories or customers unless the caller moves them.
+- **Judge for ties:** when the checks rank two or more attempts equal (only diff size would separate them), one
+  model call compares their diffs and picks the one that removes the cause for every input. It uses the strong
+  model when there is one; `result.judged` records the candidates, the choice and why. `run_task(judge=False)`
+  turns it off.
+- **Shrinking the fix:** for typed tasks with commands, once a run completes, each changed hunk outside test
+  files is undone in turn and stays undone if the verified regression test and checks still pass; the build
+  check and project check must agree with the result, or the whole fix is kept. No model calls; at most 24
+  command runs and 15 minutes. Without a verified proof nothing is removed. `result.shrunk` lists what went;
+  `run_task(shrink=False)` turns it off.
 - **Build check:** with commands, `check_build` compiles and type-checks around the edited files (py_compile,
   `node --check`, `go build` plus test compilation, `tsc --noEmit`, `cargo check`, Maven or Gradle
   test-compile, `dotnet build`, `php -l`, `ruby -c`). It runs again on the original files when it fails, and
@@ -180,6 +203,16 @@ system.
   operation the vulnerability class abuses (a file join for path traversal, a shell call for command injection,
   by CWE or wording). Each suspect names its enclosing function, and an outline of those files' classes and
   functions, with line spans, follows.
+- **Narrowing the suspects:** that ranking is lexical, so typed tasks then make one model call (the planner model
+  when there is one) that reads the code around the top suspects and the outlines, and names up to four files,
+  functions and line ranges that most likely need to change. Its answer is checked against the index (real
+  files, real lines) and goes into the brief as leads to confirm. `usage` reports `narrowing_calls`;
+  `run_task(narrow=False)` turns it off.
+- **Editing a function by name:** typed tasks also get `replace_symbol(path, name, new_code)`, which replaces a
+  whole function, method or class (decorators included) using the index's span, so the model need not copy old
+  text exactly. It goes through `edit_file`, so the edit policy, approvals and syntax checks apply as usual.
+
+All of the above that is new for typed tasks leaves `remediation` (the default task type) unchanged.
 
 ### 2. Atomic, Verifiable Changes
 Each write goes to a temporary file and is then atomically renamed into place. Before applying a
@@ -758,8 +791,11 @@ the patch is still exactly Kido's own edits. Kido is told to reproduce the probl
 and re-run the reproduction and the nearest tests; its first edit before any command is refused once. Runs
 get 100 steps and 1.2M tokens, the agent container lives an hour, and the command container (1 CPU, 2 GiB)
 is billed into each task's Modal estimate. `--no-commands` gives the older setup: 60 steps, 700k tokens and
-no way to run anything. Vul4J never gets commands: its containers need the network to fetch dependencies,
-and with it a command could fetch the fixed release. A run directory keeps the setup it started with:
+no way to run anything. Vul4J commands run in the JDK and Maven or Gradle image the project declares (the same
+images as the project check), with no network. Its dependencies are resolved first, by building the
+vulnerable version once in a container that can reach only the package repositories, and that cache is copied
+in, with Maven and Gradle set to offline. Only what the vulnerable build declares is downloaded, so a command
+cannot fetch the fixed release. That build is billed into the task's Modal estimate. A run directory keeps the setup it started with:
 resuming one with the other setup is refused, so results from before commands became the default need
 `--no-commands` to resume.
 
@@ -792,6 +828,14 @@ python -m kido.bench.security swebench --sample 10 --max-cost 2 --out runs/pilot
 **Attempts.** With commands, each task gets two attempts by default (`--attempts` to change), and their
 reproduction and bypass checks judge each other's fixes. `--attempt-models a,b` gives successive attempts
 different models. `--planner-model` names a model that plans each task's first steps.
+
+**Parallel attempts and lessons.** A task's attempts run at the same time by default, each in its own copy of
+the project and its own command container, so the agent container lives one attempt's time plus 30 minutes,
+with 2 GiB of memory per attempt. `--lessons-from DIR` gives each task the lessons Kido recorded in an earlier
+run on the same repository (or, stripped of commands, on the same CWE in another project). That run must share
+no task with this one, which is refused otherwise, so a task is never solved with notes from itself. Lessons
+are Kido's own records; reference fixes and grading logs never go into one. Records keep `lesson` and
+`lessons_given`.
 
 **Evaluation set and diagnostics.** `--eval` runs a fixed set: 30 tasks sampled with `--seed` (default 0), so
 runs with different settings can be compared. Every report also measures, against the reference fix on the

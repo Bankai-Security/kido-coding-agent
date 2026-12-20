@@ -85,7 +85,8 @@ def task(row, image=DEFAULT_IMAGE):
     evidence = (f"Security finding: {row.get('cve_id') or row['vul_id']} ({cwe}) in {row.get('repo_slug')}.\n"
                 f"Failing proof-of-vulnerability tests:\n{tests}")
     return {"benchmark": NAME, "task_type": "security_fix", "id": row["vul_id"], "goal": GOAL.format(cve=row.get("cve_id") or row["vul_id"], cwe=cwe),
-            "evidence": evidence, "pov_tests": failing_tests(row), "language": "Java", "image": image, "cve": row.get("cve_id")}
+            "evidence": evidence, "pov_tests": failing_tests(row), "language": "Java", "image": image, "cve": row.get("cve_id"),
+            "repo": row.get("repo_slug")}
 
 
 def checkout_dir(task):
@@ -132,6 +133,79 @@ def read_result(text):
     candidates = result.get("candidates") or []
     status = candidates[0].get("status") if candidates else None
     return False, status or result.get("reason") or "FAILING"
+
+
+# -- Kido's commands ------------------------------------------------------------------------------------------
+# The command container has no network, like PatchEval's and SWE-bench's. Maven and Gradle need it, so a
+# separate container that may reach the package repositories (and nothing else) resolves the vulnerable
+# version's dependencies first, and its cache is copied into the command container. Only what the vulnerable
+# build declares is downloaded, so a command cannot fetch the fixed release or its sources.
+PROJECT_DIR = "/work/project"
+REPOSITORY_DOMAINS = ("repo.maven.apache.org", "repo1.maven.org", "plugins.gradle.org", "repo.gradle.org",
+                      "services.gradle.org", "downloads.gradle.org", "github.com", "release-assets.githubusercontent.com")
+CACHE_DIRS = '"$HOME/.m2" "${GRADLE_USER_HOME:-$HOME/.gradle}"'
+
+
+def java_environment(source):
+    """``{"image", "root", "maven", "major"}`` for the command container, from the project's build files.
+
+    The same JDK and build-tool images as the project check (``project_checks.Project.java``)."""
+    from pathlib import PurePosixPath
+
+    from kido.bench.security.project_checks import Project, java_major
+
+    project = Project(source, java_sources=False)
+    manifests = sorted((p for p in project.files if p.name in {"pom.xml", "build.gradle", "build.gradle.kts"}),
+                       key=lambda p: (len(p.parts), p.name != "pom.xml", str(p)))
+    if not manifests:
+        raise ValueError("no pom.xml or build.gradle in the project")
+    root = manifests[0].parent
+    maven = manifests[0].name == "pom.xml"
+    try:
+        major = java_major(project.metadata, root, maven) or 8
+    except Exception:
+        major = 8
+    image = f"maven:3.9-eclipse-temurin-{major}" if maven else f"gradle:{7 if major <= 17 else 8}-jdk{major}"
+    return {"image": image, "root": "" if root == PurePosixPath(".") else root.as_posix(), "maven": maven,
+            "major": major}
+
+
+def _build_tool(java, files):
+    root = java["root"]
+    prefix = f"{root}/" if root else ""
+    if java["maven"]:
+        return "sh ./mvnw" if f"{prefix}mvnw" in files else "mvn"
+    return "sh ./gradlew" if f"{prefix}gradlew" in files else "gradle"
+
+
+def dependencies_script(java, files=()):
+    """Bash (with network to the package repositories): build the vulnerable project once so every dependency,
+    plugin and test provider it needs is cached, then write that cache as a tar to stdout. Best effort: a
+    failing build still leaves what it resolved."""
+    tool = _build_tool(java, set(files))
+    root = f"{PROJECT_DIR}/{java['root']}" if java["root"] else PROJECT_DIR
+    if java["maven"]:
+        build = f"{tool} -B -q -Dstyle.color=never"
+        steps = [f"{build} dependency:go-offline", f"{build} -DskipTests test-compile",
+                 f"{build} -Dtest=KidoNoSuchTest -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false test"]
+    else:
+        build = f"{tool} --no-daemon -q"
+        steps = [f"{build} testClasses", f"{build} test --tests KidoNoSuchTest"]
+    return (f"set -e; mkdir -p {PROJECT_DIR}; tar -xzf /tmp/project.tgz -C {PROJECT_DIR}; rm -f /tmp/project.tgz; "
+            f"cd {shlex.quote(root)}; set +e; " + "; ".join(f"timeout 600 {step} >&2" for step in steps) + "; "
+            f"dirs=; for d in {CACHE_DIRS}; do [ -d \"$d\" ] && dirs=\"$dirs ${{d#/}}\"; done; "
+            "[ -n \"$dirs\" ] || exit 0; tar -czf - -C / $dirs || [ $? -eq 1 ]")  # 1: a file changed while read
+
+
+def environment_script(task):
+    """Bash for the command container (no network): unpack the project and the dependency cache, make Maven
+    and Gradle work offline by default, and print the work directory."""
+    return (f"set -e; mkdir -p {PROJECT_DIR}; tar -xzf /tmp/project.tgz -C {PROJECT_DIR}; rm -f /tmp/project.tgz; "
+            "if [ -s /tmp/dependencies.tgz ]; then tar -xzf /tmp/dependencies.tgz -C /; fi; rm -f /tmp/dependencies.tgz; "
+            'mkdir -p "$HOME/.m2"; printf \'<settings><offline>true</offline></settings>\\n\' > "$HOME/.m2/settings.xml"; '
+            'g="${GRADLE_USER_HOME:-$HOME/.gradle}"; mkdir -p "$g/init.d"; '
+            'echo \'gradle.startParameter.offline = true\' > "$g/init.d/kido-offline.gradle"; '
+            f"echo {PROJECT_DIR}")
 
 
 def submission(records):
