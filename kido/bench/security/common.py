@@ -50,7 +50,7 @@ def init_baseline(workspace):
     workspace = Path(workspace)
     git_dir = workspace / ".git"
     if git_dir.is_dir():
-        shutil.rmtree(git_dir, onerror=_force_remove)
+        _remove_tree(git_dir)
     elif git_dir.exists():
         git_dir.unlink()  # a worktree or submodule pointer file
     _git(workspace, "init", "-q")
@@ -95,8 +95,25 @@ def command_executor(workspace, send):
 
 
 def _force_remove(function, path, _info):
-    os.chmod(path, 0o700)  # Git marks pack files read-only, which Windows refuses to delete.
-    function(path)
+    try:
+        os.chmod(path, 0o700)  # Git marks pack files read-only, which Windows refuses to delete.
+        function(path)
+    except FileNotFoundError:
+        pass  # removed meanwhile, for example a lock file of Git's background maintenance
+
+
+def _remove_tree(path, attempts=5):
+    """Delete ``path``; Git's background maintenance may still be adding or removing files in it."""
+    for attempt in range(attempts):
+        try:
+            shutil.rmtree(path, onerror=_force_remove)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:  # a file appeared after its directory was emptied
+            if attempt == attempts - 1:
+                raise
+            time.sleep(0.2 * (attempt + 1))
 
 
 class OpenRouterProvider(OpenAICompatibleProvider):
