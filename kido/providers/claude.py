@@ -222,7 +222,7 @@ def _to_anthropic(messages):
                 add("user", [{"type": "text", "text": text}])
         elif role == "assistant":
             blocks = message.get("provider_blocks")
-            if blocks is None:
+            if not isinstance(blocks, list):  # None, or another provider's reasoning (a dict)
                 blocks = ([{"type": "text", "text": content}] if content else []) + [
                     {"type": "tool_use", "id": call["id"], "name": call["function"]["name"],
                      "input": _arguments(call["function"].get("arguments"))}

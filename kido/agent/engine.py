@@ -308,7 +308,10 @@ class KidoAgent:
         if self._was_cut_off():
             return self._cut_off(messages, state, callback)
         state["cut_off"] = 0
-        messages.append({"role": "assistant", "content": raw_response})
+        # The reasoning behind this reply goes back with it, as in _native_step.
+        replay = getattr(self.provider, "last_replay", None)
+        messages.append({"role": "assistant", "content": raw_response,
+                         **({"provider_blocks": replay} if replay else {})})
         try:
             decision = AgentProtocol.parse(raw_response, tool_names=set(self.registry.tools))
         except ProtocolError as error:
@@ -335,8 +338,8 @@ class KidoAgent:
             # Tool calls in a cut-off reply may have half-written arguments: none of them run.
             return self._cut_off(messages, state, callback)
         state["cut_off"] = 0
-        # Providers whose replies carry more than text and calls (Claude's thinking blocks) return them
-        # as provider_blocks, to be sent back unchanged.
+        # Providers whose replies carry more than text and calls (Claude's thinking blocks, the reasoning
+        # of OpenAI-compatible models) return them as provider_blocks, to be sent back unchanged.
         extra = {"provider_blocks": turn["provider_blocks"]} if turn.get("provider_blocks") is not None else {}
         if not calls:
             messages.append({"role": "assistant", "content": content, **extra})
