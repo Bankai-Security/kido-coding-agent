@@ -20,9 +20,20 @@ from kido.cost import prices_from, run_cost
 from kido.agent.context import (build_repo_brief, compact_history, estimate_tokens, format_observation,
                                 render_tool_catalog, summarize_call)
 
-WRITE_TOOLS = {"create_file", "edit_file", "apply_patch", "delete_file"}
-# Tools that run code in the workspace: agent mode only, and each run needs the user's approval.
-EXECUTE_TOOLS = {"run_tests"}
+WRITE_TOOLS = {"create_file", "edit_file", "apply_patch", "delete_file", "revert_changes"}
+# Results that say a fix does not work yet.
+FAILED_CHECKS = {"tests_failed", "nonzero_exit", "timed_out"}
+FAILED_FIXES_BEFORE_RETRY = 3
+REPRODUCE_NOTE = ("You edited before reproducing the problem. Reproduce it now with run_command and confirm it "
+                  "fails the way the evidence describes, so you can tell whether this fix works.")
+RETRY_NOTE = (f"{FAILED_FIXES_BEFORE_RETRY} fixes in a row have still failed their check. Do not stack more edits "
+              "on this approach: record under Tried in update_notes what it showed, call revert_changes with the "
+              "hypothesis that failed, and work from a different explanation of the problem.")
+# Tools that run code: agent mode only. run_tests needs the user's approval for each run; run_command
+# exists only when the caller supplies a disposable environment to run commands in.
+EXECUTE_TOOLS = {"run_tests", "run_command", "verify_regression_test"}
+# Tools whose result depends on the environment, which any of them can change.
+COMMAND_TOOLS = {"run_command", "verify_regression_test"}
 _GAVE_UP = object()
 _CUT_OFF = object()
 # A reply the output limit cut off (finish_reason "length") is retried with twice the room, up to this
@@ -36,15 +47,25 @@ CUT_OFF_NOTE = ("Your previous reply hit the output limit before it was complete
 # first gets a redirect naming concrete next steps; a model that still repeats is not progressing.
 MAX_CONSECUTIVE_REPEATS = 3
 READ_TOOLS = {"read_file", "get_file_context", "list_directory"}
+# The autonomous prompt's line for runs without run_command, and what replaces it when the tool exists.
+NO_COMMANDS_LINE = ("- You cannot run commands. CI, deployment and verification run after you finish, and their\n"
+                    "  results come back to you in a later attempt as evidence.\n")
+COMMANDS_LINE = ("- You can run commands with run_command (see \"Running commands\" below). CI, deployment and\n"
+                 "  verification still run after you finish.\n")
 BUDGET_KEYS = ("max_steps", "max_history_turns", "max_observation_length", "history_char_budget",
                "max_protocol_errors", "max_total_tokens", "context_budget")
+
+
+
+def new_progress():
+    return {"edited": False, "checked": False, "failed_fixes": 0, "reproduce_noted": False}
 
 
 class KidoAgent:
 
     def __init__(self, root=None, provider=None, permission_prompt=None, mode="agent", model=None,
                  policy=None, budget=None, autonomous=False, trust_workspace=True, lookup_client=None,
-                 tool_calling=None, command_prompt=None):
+                 tool_calling=None, command_prompt=None, command_executor=None):
 
         config = load_config(root, trust_workspace=trust_workspace)
         self.mode = mode
@@ -68,7 +89,8 @@ class KidoAgent:
             lookup_client = LookupClient()
         self.registry = ToolRegistry(root, permission_prompt, policy=policy, lookup_client=lookup_client,
                                      command_prompt=command_prompt, validation_commands=config.get("validation_commands") or [],
-                                     command_timeout=int(config["command_timeout"]))
+                                     command_timeout=int(config["command_timeout"]),
+                                     command_executor=command_executor)
         mode_setting = tool_calling or config.get("tool_calling", "auto")
         capable = hasattr(self.provider, "chat_tools")
         self.native = capable and (mode_setting == "native" or
@@ -87,10 +109,22 @@ class KidoAgent:
     def build_system_prompt(self):
 
         base = AUTONOMOUS_SYSTEM_PROMPT if self.autonomous else SYSTEM_PROMPT
+        guidance = ""
+        if "update_notes" in self.registry.tools:
+            from kido.tools.notes import GUIDANCE as NOTES_GUIDANCE
+            guidance += "\n\n" + NOTES_GUIDANCE
+        if "revert_changes" in self.registry.tools and self.mode == "agent":
+            from kido.tools.revert import GUIDANCE as REVERT_GUIDANCE
+            guidance += "\n\n" + REVERT_GUIDANCE
+        if "run_command" in self.registry.tools:
+            from kido.tools.commands import GUIDANCE
+            base = base.replace(NO_COMMANDS_LINE, COMMANDS_LINE)
+            guidance += "\n\n" + getattr(self.registry.command_executor, "guidance", GUIDANCE)
         if self.native:
             # Tools travel in the API's tools field; drop the text protocol and catalog.
-            return base.split(JSON_PROTOCOL_MARKER, 1)[0].rstrip() + "\n\n" + NATIVE_PROTOCOL
-        return base + "\nAvailable tools (arguments marked ? are optional):\n" + render_tool_catalog(self.registry.get_schemas())
+            return base.split(JSON_PROTOCOL_MARKER, 1)[0].rstrip() + guidance + "\n\n" + NATIVE_PROTOCOL
+        return (base + "\nAvailable tools (arguments marked ? are optional):\n"
+                + render_tool_catalog(self.registry.get_schemas()) + guidance)
 
     def emit(self, callback, event, data):
 
@@ -170,7 +204,8 @@ class KidoAgent:
                 *self.history,
                 {"role": "user", "content": self.build_prompt(prompt, evidence, include_brief)},
             ]
-            state = {"executed": set(), "index": {}, "protocol_errors": 0, "results": {}, "repeats": 0, "cut_off": 0}
+            state = {"executed": set(), "index": {}, "protocol_errors": 0, "results": {}, "repeats": 0, "cut_off": 0,
+                     "progress": new_progress()}
             first_step = 1
         # A cut-off reply raises the provider's output limit for the rest of the run; the next run starts
         # from the configured limit again.
@@ -201,7 +236,7 @@ class KidoAgent:
                 "state": {"executed": sorted(state["executed"]),
                           "index": {str(k): list(v) for k, v in state["index"].items()},
                           "protocol_errors": state["protocol_errors"], "repeats": state["repeats"],
-                          "cut_off": state["cut_off"]},
+                          "cut_off": state["cut_off"], "progress": dict(state.get("progress") or new_progress())},
                 "usage": dict(self.usage),
                 "counters": {"model_calls": self.model_calls, "cut_off_replies": self.cut_off_replies,
                              "retries": self.retries}}
@@ -212,7 +247,8 @@ class KidoAgent:
         saved = snapshot["state"]
         state = {"executed": set(saved["executed"]), "results": {},
                  "index": {int(k): tuple(v) for k, v in saved["index"].items()},
-                 "protocol_errors": saved["protocol_errors"], "repeats": saved["repeats"], "cut_off": saved["cut_off"]}
+                 "protocol_errors": saved["protocol_errors"], "repeats": saved["repeats"], "cut_off": saved["cut_off"],
+                 "progress": {**new_progress(), **(saved.get("progress") or {})}}
         self.native = bool(snapshot.get("native", self.native)) and hasattr(self.provider, "chat_tools")
         self.usage.update(snapshot.get("usage") or {})
         counters = snapshot.get("counters") or {}
@@ -242,9 +278,16 @@ class KidoAgent:
                 return outcome("cancelled", "Workflow cancelled.", step)
             if token_budget and self.total_tokens() >= token_budget:
                 return outcome("budget_exhausted", f"Token budget of {token_budget} reached.", step)
+            if self.autonomous and self.registry.changes.journal and not state.get("finish_requested"):
+                average = self.total_tokens() / max(self.model_calls, 1)
+                if step >= max_steps - 1 or (token_budget and token_budget - self.total_tokens() < 3 * average):
+                    messages.append({"role": "user", "content": "The run is nearly out of budget. Finish the "
+                                     "current repair and submit it for the available checks now."})
+                    state["finish_requested"] = True
             dropped = compact_history(messages, state["index"], self.budget["history_char_budget"])
             if dropped:
                 state["executed"].difference_update(dropped)
+                self.usage["compactions"] = self.usage.get("compactions", 0) + 1
                 self.emit(callback, "context_compacted", {"elided": len(dropped)})
 
             try:
@@ -431,7 +474,16 @@ class KidoAgent:
         self.emit(callback, "tool_result", {"tool": tool_name, "success": result["success"],
                                             **({"error": result["error"]} if "error" in result else {})})
         state["results"][signature] = result
+        if tool_name in COMMAND_TOOLS:
+            # A command can change the environment, so any other command may give a new result now.
+            # Only the same command twice in a row, with nothing in between, counts as a repeat.
+            state["executed"] = {call for call in state["executed"] if call == signature or call.startswith("invalid:")
+                                 or json.loads(call)["tool"] not in COMMAND_TOOLS}
         applied = result.get("result") if isinstance(result.get("result"), dict) else {}
+        note = self._track_progress(tool_name, applied, state)
+        if note:
+            result = {**result, "note": note}
+            state["results"][signature] = result
         if tool_name in WRITE_TOOLS and applied.get("status") == "applied":
             self.emit(callback, "diff", {"path": applied.get("path"), "diff": applied.get("diff", "")})
             # Files changed, so earlier reads are stale: allow them again.
@@ -439,8 +491,45 @@ class KidoAgent:
                                  if not call.startswith("invalid:") and json.loads(call)["tool"] in WRITE_TOOLS}
         return result, signature
 
-    def record_usage(self, messages, response):
-        usage = getattr(self.provider, "last_usage", None)
+    def _track_progress(self, tool_name, payload, state):
+        """A note for the model when it edits before reproducing, or keeps stacking fixes that fail."""
+        progress = state.setdefault("progress", new_progress())
+        status = payload.get("status")
+        if tool_name == "revert_changes":
+            if status == "applied":
+                progress.update(edited=False, failed_fixes=0)
+            return None
+        if tool_name in WRITE_TOOLS:
+            if status != "applied":
+                return None
+            progress["edited"] = True
+            if (self.autonomous and "run_command" in self.registry.tools and not progress["checked"]
+                    and not progress["reproduce_noted"]):
+                progress["reproduce_noted"] = True
+                return REPRODUCE_NOTE
+            return None
+        if tool_name not in EXECUTE_TOOLS or status in {None, "failed", "rejected"}:
+            return None
+        progress["checked"] = True
+        if not progress["edited"]:
+            return None
+        # The first check after a round of edits says whether that fix works.
+        progress["edited"] = False
+        failed = status in FAILED_CHECKS or (
+            status == "not_verified" and (payload.get("with_fix") or {}).get("exit_code") != 0)
+        progress["failed_fixes"] = progress["failed_fixes"] + 1 if failed else 0
+        if progress["failed_fixes"] >= FAILED_FIXES_BEFORE_RETRY:
+            progress["failed_fixes"] = 0
+            return RETRY_NOTE
+        return None
+
+    def record_usage(self, messages, response, provider=None):
+        provider = provider or self.provider
+        usage = getattr(provider, "last_usage", None)
+        if provider is not self.provider:
+            self.usage["separate_reviewer"] = True
+        if not usage or usage.get("cost") is None:
+            self.usage["missing_request_cost"] = True
         if usage and usage.get("prompt_tokens") is not None:
             self.usage["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
             self.usage["completion_tokens"] += int(usage.get("completion_tokens") or 0)
@@ -450,7 +539,7 @@ class KidoAgent:
                     self.usage[key] = self.usage.get(key, 0) + int(usage[key])
             if usage.get("cost") is not None:
                 self.usage["reported_cost"] = self.usage.get("reported_cost", 0.0) + float(usage["cost"])
-            self.provider.last_usage = None
+            provider.last_usage = None
         else:
             # Providers that report nothing are estimated, so budgets still apply.
             self.usage["prompt_tokens"] += estimate_tokens("".join(m.get("content") or "" for m in messages))
@@ -461,9 +550,14 @@ class KidoAgent:
         return self.usage["prompt_tokens"] + self.usage["completion_tokens"]
 
     def usage_report(self):
-        return {"model_calls": self.model_calls, "cut_off_replies": self.cut_off_replies, "retries": self.retries,
-                **self.usage,
-                "total_tokens": self.total_tokens(), **run_cost(self.usage, self.prices)}
+        cost = run_cost(self.usage, self.prices)
+        if self.usage.get("separate_reviewer") and self.usage.get("missing_request_cost"):
+            cost = {"cost_usd": None, "cost_source": None}
+        report = {"model_calls": self.model_calls, "cut_off_replies": self.cut_off_replies, "retries": self.retries,
+                  **self.usage, "total_tokens": self.total_tokens(), **cost}
+        if self.usage.get("cache_read_tokens") is not None and self.usage["prompt_tokens"]:
+            report["cache_hit_rate"] = round(self.usage["cache_read_tokens"] / self.usage["prompt_tokens"], 3)
+        return report
 
     def reset(self):
 

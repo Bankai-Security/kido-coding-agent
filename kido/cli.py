@@ -100,9 +100,16 @@ def main():
         console.print(f"\nCommand: {argv!r}", style="bold")
         return console.input("Run this command? [y/N] ").strip().lower() in {"y", "yes"}
 
+    def approve_shell_command(command):
+        console.print("\nShell command:", style="bold")
+        console.print(Syntax(command, "bash", theme="ansi_dark"))
+        return console.input("Run it in the workspace? [y/N] ").strip().lower() in {"y", "yes"}
+
+    from kido.tools.executors import HostExecutor
     config = load_config(workspace)
     agent = KidoAgent(root=workspace, permission_prompt=approve_change, mode=args.mode, model=args.model,
-                      command_prompt=approve_command)
+                      command_prompt=approve_command,
+                      command_executor=HostExecutor(workspace, approve_shell_command))
     sessions = SessionStore(config.get("session_persistence", True))
     session_id = args.resume or sessions.create()
     if args.resume:

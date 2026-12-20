@@ -237,6 +237,8 @@ def _usage(usage):
     if isinstance(usage.get("cost"),(int,float)): result["cost"]=float(usage["cost"])
     details=usage.get("prompt_tokens_details") or {}
     if isinstance(details.get("cached_tokens"),int): result["cache_read_tokens"]=details["cached_tokens"]
+    # DeepSeek's own API reports cache hits at the top level.
+    elif isinstance(usage.get("prompt_cache_hit_tokens"),int): result["cache_read_tokens"]=usage["prompt_cache_hit_tokens"]
     return result
 
 

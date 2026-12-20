@@ -91,6 +91,36 @@ system.
   add arguments that narrow the run, such as a test file, and arguments that skip tests are
   refused. Failures come back as a build-log digest. The tool is available only in `agent` mode,
   and headless runs never get it.
+- **Run commands:** `run_command` runs a shell command so Kido can reproduce a problem, check its fix
+  and run tests. Where it runs depends on how Kido is started:
+  - **Interactive CLI:** in the workspace on your machine, after you approve each command (Git Bash or
+    PowerShell on Windows, bash elsewhere).
+  - **Headless runs and `kido serve`:** only when the operator opts in, in a throwaway Docker or Podman
+    container per run (see `KIDO_SANDBOX_IMAGE` below). The container has no network by default. The
+    workspace is mounted read-only and copied in, Kido's edits are copied over before every command, and
+    nothing a command changes comes back, so the change set is always exactly Kido's own edits.
+  - **Python API:** pass `command_executor=` (`ContainerExecutor`, `HostExecutor`, or your own callable).
+- **Regression tests:** with `run_command`, Kido is asked to turn its reproduction into a test in the
+  project's suite and prove it with `verify_regression_test`. That tool runs the test with Kido's fix and
+  again with every non-test change temporarily undone, and reports it verified only when the test fails
+  without the fix and passes with it. If Kido finishes without a verified test, it is asked once to add
+  one or explain why it cannot. The result is in `result.regression_test` and in the PR description.
+- **Localization from evidence:** stack frames in the evidence (Python, Java/Kotlin, JavaScript/TypeScript,
+  Go, C#, Ruby and plain `file:line`) that resolve to files in the repository, and failing tests mapped to
+  the code they import (Python, JavaScript) or are named after (Java, Go), lead the repository brief.
+  Frames in dependencies and the standard library are dropped. With `run_command`, an edit made before any
+  reproduction gets a reminder to reproduce first.
+- **Starting over:** `revert_changes` puts Kido's changed files back to their original content and records
+  why the approach failed. After three fixes in a row that still fail their check, Kido is told to revert
+  and try a different explanation instead of stacking more edits.
+- **Several attempts:** `run_task(..., attempts=N)` makes up to N independent fixes, each from the original
+  files with its own budget, and keeps the best by Kido's own checks: the project check, a finished run, a
+  verified regression test, the review verdict, then the smaller diff. It stops early once an attempt passes
+  them all. Later attempts sample more freely and are told why earlier ones were discarded. Cost grows with
+  each attempt; `result.attempts` lists them.
+- **Cache-friendly history:** once history passes `history_char_budget`, the oldest tool output is trimmed
+  in one batch down to 60% of the budget, so the earlier messages, and the provider's prompt cache over
+  them, stay unchanged for many steps. `usage` reports `compactions` and `cache_hit_rate`.
 
 ### 2. Atomic, Verifiable Changes
 Each write goes to a temporary file and is then atomically renamed into place. Before applying a
@@ -397,6 +427,8 @@ endpoint, model or API key.
 | `PORT` / `KIDO_PORT` | Port for `kido serve` (Railway and similar platforms set `PORT`) |
 | `KIDO_HOST` | Address for `kido serve` (`0.0.0.0` in the container image; `::` for IPv6 private networks) |
 | `KIDO_PRICE_INPUT` / `KIDO_PRICE_OUTPUT` / `KIDO_PRICE_CACHE_READ` / `KIDO_PRICE_CACHE_WRITE` | Override the prices above |
+| `KIDO_SANDBOX_IMAGE` | Give headless runs `run_command` in a throwaway container of this image, or `devcontainer` to use the workspace's `.devcontainer` image. Unset: no commands |
+| `KIDO_SANDBOX_ENGINE` / `KIDO_SANDBOX_NETWORK` / `KIDO_SANDBOX_CPUS` / `KIDO_SANDBOX_MEMORY` | `docker` or `podman` (default: whichever is on `PATH`); `1` to allow network; container limits |
 | `KIDO_AUTO_RESUME` | Set to `0` so that `kido serve` does not resume interrupted runs at startup (they wait for `/resume`) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | Export OpenTelemetry traces from `kido serve` over OTLP/HTTP (needs the `otel` extra; other `OTEL_*` variables apply) |
 
@@ -427,6 +459,7 @@ from `KIDO_API_KEY`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, or, on your 
 
 ```python
 from kido.api import run_task
+from kido.tools.executors import ContainerExecutor
 
 result = run_task(
     "/path/to/checkout",
@@ -435,6 +468,7 @@ result = run_task(
     policy="remediation",       # or "interactive", "pipeline", or a policy dict
     budget={"max_steps": 40},
     self_review=True,           # one review pass and a PR description
+    command_executor=ContainerExecutor("python:3.12"),  # optional: run_command in a throwaway container
 )
 
 result.status          # completed | no_change | escalated | guard_rejected | gave_up | budget_exhausted | cancelled | error
@@ -445,6 +479,8 @@ result.usage           # model_calls, prompt_tokens, completion_tokens, total_to
 result.checks          # per-file syntax results: [{path, ok, kind, errors, hard}]
 result.review          # {verdict: approve | revise | unavailable, issues, revisions}
 result.pr_description  # markdown PR body, when the review succeeded
+result.regression_test # {verified, command, tests, exit_with_fix, exit_without_fix}, with run_command
+result.attempts        # with attempts=N: one summary per attempt; result.chosen_attempt is the one kept
 ```
 
 `KidoSession` provides the multi-turn equivalent for interactive interfaces. It routes each edit
@@ -629,11 +665,27 @@ repository holding one commit: the vulnerable code. Vul4J checkouts carry the hu
 clones carry the fixing commit, so the copy leaves out the `VUL4J/` directory and the original history.
 Advisory lookups are off.
 
+**Several attempts (`--attempts N`).** Kido makes up to N independent fixes per task and submits the best by
+its own checks (project check, finished run, verified regression test, review), never by the grader, so the
+score stays honest. It stops early when an attempt passes them all. Model cost and agent time can grow up to
+N times; `--max-cost` still caps the run. Records list every attempt and which one was submitted.
+
 **Which patches count.** A patch is submitted when Kido shipped it (status `completed` or `escalated`), and
 also, by default, when the run ran out of budget or gave up but left a change that passes Kido's own syntax
 and test-integrity checks. Grading counts a missing patch as a failure either way. `--only-finished`
 submits completed runs only; `--submit-any-diff` submits whatever is on disk. Each record says whether its
 patch came from an unfinished run (`submitted_unfinished`), so both rates can be reported.
+
+**Running commands (`--commands`, PatchEval only).** Kido gets a `run_command` tool. Each command runs
+in a separate container of the task's own image, with the project's dependencies installed and no network.
+Before the first command, that container loses the grading script, the patch slot, every other top-level
+`/workspace` entry and the project's Git history, so no command can read the test that scores the task or
+the upstream fix. Kido's edits are copied in before every command; nothing a command changes comes back, so
+the patch is still exactly Kido's own edits. Kido is told to reproduce the problem under `/tmp`, fix it,
+and re-run the reproduction and the nearest tests. Runs get 100 steps and 800k tokens, the agent container
+lives an hour, and the command container (1 CPU, 2 GiB) is billed into each task's Modal estimate. Vul4J is
+refused: its containers need the network to fetch dependencies, and with it a command could fetch the
+fixed release.
 
 **Model.** OpenRouter, pinned to one provider (`deepseek/deepseek-v4-flash-0731` on DeepInfra by default), so a
 run does not mix prices or quantizations.

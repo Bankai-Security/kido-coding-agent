@@ -6,6 +6,7 @@ history. So Kido never works in the benchmark's own checkout. It gets a copy of 
 repository holding one commit, the vulnerable baseline, and its patch is the diff against that commit.
 """
 
+import base64
 import os
 import shutil
 import subprocess
@@ -29,6 +30,9 @@ DEFAULT_BUDGET = {"max_steps": 60, "max_total_tokens": 500000}
 # change that fails them ends as guard_rejected instead. Grading counts a missing patch as a failure, so
 # submitting it can only add solves. --only-finished keeps the strict rule; --submit-any-diff submits
 # whatever is on disk.
+# With run_command (--commands), each step can be a test run, so the model needs more of them.
+COMMAND_BUDGET = {"max_steps": 100, "max_total_tokens": 800000}
+
 SUBMIT_STATUSES = {"completed", "escalated"}
 UNFINISHED_STATUSES = {"budget_exhausted", "gave_up"}
 
@@ -63,6 +67,31 @@ def workspace_diff(workspace):
     _git(workspace, "add", "-A", "-f")
     diff = _git(workspace, "diff", "--cached", "--no-color", "--no-ext-diff", "HEAD").stdout
     return diff if not diff or diff.endswith("\n") else diff + "\n"
+
+
+def edited_files(workspace, touched):
+    """Every file changed since the baseline, plus any changed earlier (``touched``, updated in place), as
+    base64 content, or None when deleted. A file changed back is sent again so its copy is restored too."""
+    workspace = Path(workspace)
+    _git(workspace, "add", "-A", "-f")
+    names = _git(workspace, "diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD").stdout
+    touched.update(name for name in names.split("\0") if name)
+    files = {}
+    for name in sorted(touched):
+        path = workspace / name
+        files[name] = base64.b64encode(path.read_bytes()).decode("ascii") if path.is_file() else None
+    return files
+
+
+def command_executor(workspace, send):
+    """A run_command executor: ``send({"command", "timeout", "files"})`` runs it in the task environment and
+    returns ``{"exit_code", "output", ...}`` or ``{"error"}``."""
+    touched = set()
+
+    def execute(command, timeout):
+        return send({"command": command, "timeout": timeout, "files": edited_files(workspace, touched)})
+
+    return execute
 
 
 def _force_remove(function, path, _info):
@@ -103,12 +132,14 @@ def provider_from_env(settings=None):
                               reasoning_effort=settings.get("reasoning_effort") or None)
 
 
-def solve(task, workspace, provider=None, settings=None, on_event=None):
+def solve(task, workspace, provider=None, settings=None, on_event=None, validate=None, reviewer_provider=None,
+          command_request=None):
     """Run Kido on one benchmark task in ``workspace`` and return a JSON-ready record.
 
     ``task`` holds ``id``, ``goal`` and ``evidence``. ``settings`` may hold ``budget``, ``policy``,
     ``self_review``, ``submit_any_diff``, ``submit_unfinished`` (default true) and the provider settings
-    of ``provider_from_env``.
+    of ``provider_from_env``. ``command_request(request)`` runs Kido's commands in the task's environment
+    (see ``kido.bench.security.environment``); without it Kido has no run_command tool.
     """
     from kido.api import run_task
 
@@ -116,24 +147,32 @@ def solve(task, workspace, provider=None, settings=None, on_event=None):
     workspace = Path(workspace)
     init_baseline(workspace)
     provider = provider or provider_from_env(settings)
+    if settings.get("self_review", True) and settings.get("reviewer_model") and reviewer_provider is None:
+        reviewer_provider = provider_from_env({**settings, "model": settings["reviewer_model"],
+                                               "provider_order": settings.get("reviewer_provider_order", [])})
+    executor = command_executor(workspace, command_request) if command_request else None
     started = time.monotonic()
     result = run_task(workspace, task["goal"], evidence=task.get("evidence"),
                       policy=settings.get("policy", "remediation"), provider=provider,
-                      budget={**DEFAULT_BUDGET, **(settings.get("budget") or {})},
+                      budget={**(COMMAND_BUDGET if executor else DEFAULT_BUDGET), **(settings.get("budget") or {})},
                       self_review=settings.get("self_review", True),
                       lookup_client=False,  # no advisory lookups: they could point at the upstream fix
-                      on_event=on_event)
+                      on_event=on_event, validate=validate, reviewer_provider=reviewer_provider,
+                      command_executor=executor, attempts=settings.get("attempts", 1))
     seconds = round(time.monotonic() - started, 2)
     diff = workspace_diff(workspace)
     unfinished = result.status in UNFINISHED_STATUSES and settings.get("submit_unfinished", True)
     submitted = bool(diff) and (settings.get("submit_any_diff") or result.status in SUBMIT_STATUSES or unfinished)
     return {"id": task["id"], "status": result.status, "summary": (result.summary or "")[:4000],
-            "steps": result.steps, "usage": result.usage, "agent_seconds": seconds,
+            "steps": result.steps, "usage": result.usage, "agent_seconds": seconds, "validation": result.validation,
+            "reviewer_model": settings.get("reviewer_model") or getattr(provider, "model", None),
             "review": (result.review or {}).get("verdict"),
             "review_issues": (result.review or {}).get("issues") or [],
             "violations": [str(v) for v in result.violations],
             "escalation": ({"path": result.escalation.get("path"), "reason": result.escalation.get("reason")}
                            if result.escalation else None),
             "changed_paths": [c["path"] for c in result.changed_files],
+            "regression_test": result.regression_test,
+            "attempts": result.attempts, "chosen_attempt": result.chosen_attempt,
             "diff": diff, "patch": diff if submitted else "",
             "submitted_unfinished": bool(submitted and result.status in UNFINISHED_STATUSES)}

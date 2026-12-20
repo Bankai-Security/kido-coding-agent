@@ -277,6 +277,7 @@ def report(bench, out_dir):
         "median_prompt_tokens": median(u.get("prompt_tokens") for u in usage),
         "median_completion_tokens": median(u.get("completion_tokens") for u in usage),
         "median_cache_read_tokens": median(u.get("cache_read_tokens") for u in usage),
+        "median_cache_hit_rate": median(u.get("cache_hit_rate") for u in usage),
         "budget_exhausted": sum(1 for r in scored if r.get("status") == "budget_exhausted"),
         "median_agent_seconds": median(r.get("agent_seconds") for r in scored),
         "median_task_seconds": median(r.get("seconds") for r in scored),

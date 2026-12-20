@@ -64,6 +64,28 @@ class ReviewTests(unittest.TestCase):
         reviewer_input = provider.requests[-1][1]["content"]
         self.assertIn("-    <dependency><artifactId>log4j-core</artifactId><version>2.14.1", reviewer_input)
 
+    def test_separate_reviewer_sees_live_context_and_validation(self):
+        class Metered(ScriptedProvider):
+            def chat(self, messages, structured=False):
+                self.last_usage = {"prompt_tokens": 5, "completion_tokens": 3, "cost": 0.01}
+                return super().chat(messages, structured)
+
+        (self.root / "convert.py").write_text("def normalize(value):\n    return value.lower()\n")
+        (self.root / "client.py").write_text("from convert import normalize\ndef render(v):\n    return normalize(v)\n")
+        (self.root / "test_behavior.py").write_text("from convert import normalize\ndef test_behavior():\n    assert normalize('X') == 'x'\n")
+        editor = Metered([tool("edit_file", path="convert.py", old_text="value.lower()", new_text="value.casefold()"), final()])
+        reviewer = Metered([review("approve")])
+        result = run_task(self.root, "Use Unicode case folding", provider=editor, reviewer_provider=reviewer,
+                          lookup_client=False, validate=lambda _: {"status": "passed", "checks": ["pytest test_behavior.py"]})
+        self.assertEqual(result.status, "completed")
+        message = reviewer.requests[0][1]["content"]
+        for detail in ("Edited normalize", "value.casefold()", "client.py:", "Related test test_behavior.py:",
+                       "pytest test_behavior.py", '"status": "passed"'):
+            self.assertIn(detail, message)
+        self.assertEqual(len(editor.requests), 2)
+        self.assertEqual(result.usage["total_tokens"], 24)
+        self.assertAlmostEqual(result.usage["cost_usd"], 0.03)
+
     def test_revise_runs_exactly_one_more_round(self):
         result, provider = self.run_script([
             tool("edit_file", path="pom.xml", old_text="2.14.1", new_text="2.15.0"),

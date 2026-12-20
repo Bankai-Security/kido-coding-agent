@@ -17,7 +17,7 @@ from kido.tools.repository import RepositoryIndex, ContextManager, RepoTool, Git
 class ToolRegistry:
 
     def __init__(self, root=None, permission_prompt=None, policy=None, lookup_client=None, command_prompt=None,
-                 validation_commands=(), command_timeout=120):
+                 validation_commands=(), command_timeout=120, command_executor=None):
 
         self.workspace = Workspace(root, policy=policy)
         self.policy = policy
@@ -56,6 +56,8 @@ class ToolRegistry:
         }
         for name, (description, props, operation) in schemas.items():
             self.register(ModificationTool(self.changes, name, description, props, operation))
+        from kido.tools.revert import RevertChangesTool
+        self.register(RevertChangesTool(self.changes, self.workspace))
         for name in ("get_repository_map","find_symbol","get_symbol_definition","find_references","get_dependencies","get_file_context","search_repository"):
             self.register(RepoTool(self.index,name))
         from kido.tools.buildlog import AnalyzeBuildLogTool
@@ -82,6 +84,19 @@ class ToolRegistry:
             self.register(RunTestsTool(self.command_runner,
                                        lambda: resolve_test_command(configured, detect_test_command(self.workspace.root)),
                                        self.known_paths))
+        from kido.tools.notes import UpdateNotesTool
+        self.register(UpdateNotesTool())
+        self.command_executor = command_executor
+        if command_executor is not None:
+            # The caller chose where commands run: a disposable container, or this machine with the user's
+            # approval inside the executor.
+            from kido.tools.commands import RunCommandTool
+            from kido.tools.regression import VerifyRegressionTestTool
+            if hasattr(command_executor, "attach"):
+                command_executor.attach(self.workspace.root,
+                                        lambda: list(dict.fromkeys(e["path"] for e in self.changes.journal)))
+            self.register(RunCommandTool(command_executor))
+            self.register(VerifyRegressionTestTool(command_executor, self.changes, self.workspace))
         self.pipeline_proposals = None
         if policy is not None and policy.pipeline_files == "escalate":
             from kido.tools.escalation import ProposePipelineChangeTool
@@ -121,10 +136,12 @@ class ToolRegistry:
                 **(arguments or {})
             )
 
-            return {
-                "success": result.get("status") not in {"rejected", "failed"} if isinstance(result, dict) else True,
-                "result": result
-            }
+            success = result.get("status") not in {"rejected", "failed"} if isinstance(result, dict) else True
+            response = {"success": success, "result": result}
+            if not success and result.get("error"):
+                # A failed result's body is not shown to the model, so its reason must travel as the error.
+                response["error"] = str(result["error"])
+            return response
 
         except Exception as error:
 
@@ -134,6 +151,12 @@ class ToolRegistry:
             }
 
     def close(self, purge=False):
+        executor, self.command_executor = getattr(self, "command_executor", None), None
+        if executor is not None and hasattr(executor, "close"):
+            try:
+                executor.close()
+            except Exception:
+                pass
         if self.lookup_client is not None:
             self.lookup_client.close()
         self.index.close()

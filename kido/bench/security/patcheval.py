@@ -25,7 +25,7 @@ EVAL_TIMEOUT = 600
 
 GOAL = ("Fix the security vulnerability in this repository that the evidence describes (a CVE advisory). "
         "Change the vulnerable code so the issue can no longer be exploited, and keep the project's existing "
-        "behaviour otherwise. Do not modify, skip or delete tests.")
+        "behaviour otherwise. You may add tests; never weaken, skip or delete existing ones.")
 
 
 def load_dataset(path):
@@ -111,8 +111,36 @@ def prepare_script(task):
             # As the official runner does: the patch slot is removed, in this throwaway container, before the
             # agent sees the project. Deleting it is portable; tar --exclude patterns match differently in
             # GNU, BSD and BusyBox tar, and BSD tar would also drop a project's own nested fix.patch.
-            'if [[ "$W" -ef /workspace ]]; then rm -f /workspace/fix.patch; fi\n'
+            # The grading script goes too: when the project is /workspace itself it sits among the project's
+            # files, and it names the test that scores the task. Grading uses a fresh container.
+            'if [[ "$W" -ef /workspace ]]; then rm -f /workspace/fix.patch /workspace/fix-run.sh; fi\n'
             'cd "$W" && tar --exclude=./.git --exclude=node_modules -czf - .')
+
+
+def environment_script(task):
+    """Bash that readies a task container for Kido's commands and prints the project's work directory.
+
+    Commands run in the image itself, so everything the grader brings is removed first: the patch slot and
+    grading script, every other top-level /workspace entry when the project sits deeper (as the official
+    runner does), and the project's Git history, which in a full clone holds the upstream fix."""
+    body = "\n".join("  " + line for line in workdir_script(task).splitlines())
+    return (f"find_workdir() {{\n{body}\n}}\n"
+            "W=$(find_workdir) || exit 3\n"
+            'if [[ "$W" -ef /workspace ]]; then\n'
+            "  rm -f /workspace/fix.patch /workspace/fix-run.sh\n"
+            "else\n"
+            '  top="${W#/workspace/}"; top="${top%%/*}"\n'
+            '  find /workspace -mindepth 1 -maxdepth 1 ! -name "$top" -exec rm -rf {} +\n'
+            "fi\n"
+            'rm -rf "$W/.git"\n'
+            'echo "$W"')
+
+
+def project_tests_archive(task):
+    """Export committed project files only. Image-local grading scripts and fixtures stay in the grader."""
+    body = workdir_script(task)
+    return (f"set -e\nfind_workdir() {{\n{body}\n}}\nW=$(find_workdir)\ncd \"$W\"\n"
+            "git archive --format=tar.gz HEAD -- . ':(exclude,top)fix-run.sh' ':(exclude,top)fix.patch'")
 
 
 def evaluation_input(task, patch):

@@ -255,6 +255,26 @@ class Vul4JTests(unittest.TestCase):
         self.assertEqual(json.loads(payload), [{"vul_id": "VUL4J-10", "candidates": [{"name": "kido", "diff": "d\n"}]}])
 
 
+class CompilerTransportTests(unittest.TestCase):
+    def test_worker_frames_split_across_reads(self):
+        import io
+        from unittest.mock import Mock
+        from kido.bench.security.modal_backend import ModalBackend
+
+        backend = object.__new__(ModalBackend)
+        backend.agent_timeout = 600
+        sandbox = Mock()
+        process = sandbox.exec.return_value
+        process.stdout = ['KIDO_VAL', 'IDATE "first\\nsecond"\nKIDO_SECURITY_', 'RESULT {}\n']
+        process.stderr = io.StringIO("progress")
+        process.wait.return_value = 0
+        validate = Mock(return_value={"status": "passed"})
+        code, result, errors = backend._worker_with_validation(sandbox, validate)
+        validate.assert_called_once_with("first\nsecond")
+        process.stdin.write.assert_called_once_with(b'{"status": "passed"}\n')
+        self.assertEqual((code, result, errors), (0, "KIDO_SECURITY_RESULT {}", "progress"))
+
+
 class FakeBackend:
     """Prepare hands out a small project; grading passes when the patch uses execFile."""
 
