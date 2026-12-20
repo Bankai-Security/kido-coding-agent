@@ -266,6 +266,10 @@ def report(bench, out_dir):
         "kido_status": dict(Counter(r.get("status") for r in records)),
         "error_phases": dict(Counter(r.get("phase") for r in records if r.get("status") == "error")),
         "patch_submitted": sum(1 for r in scored if r.get("patch")),
+        # Patches from runs that ran out of budget or gave up, and how many of them passed: subtract
+        # these for the rate of finished runs only.
+        "submitted_unfinished": sum(1 for r in scored if r.get("submitted_unfinished")),
+        "passed_unfinished": sum(1 for r in passed if r.get("submitted_unfinished")),
         "model_cost_usd": round(sum(model_cost), 4),
         "model_cost_per_task_usd": round(sum(model_cost) / len(model_cost), 5) if model_cost else None,
         "cost_source": sorted({u.get("cost_source") for u in usage if u.get("cost_source")}),
@@ -273,6 +277,7 @@ def report(bench, out_dir):
         "median_prompt_tokens": median(u.get("prompt_tokens") for u in usage),
         "median_completion_tokens": median(u.get("completion_tokens") for u in usage),
         "median_cache_read_tokens": median(u.get("cache_read_tokens") for u in usage),
+        "median_cache_hit_rate": median(u.get("cache_hit_rate") for u in usage),
         "budget_exhausted": sum(1 for r in scored if r.get("status") == "budget_exhausted"),
         "median_agent_seconds": median(r.get("agent_seconds") for r in scored),
         "median_task_seconds": median(r.get("seconds") for r in scored),
@@ -291,6 +296,9 @@ def format_summary(summary):
         lines.append(f"grader control run ({', '.join(summary['control'])}): no model was called")
     if summary["errors"]:
         lines.append(f"{summary['errors']} errored and not scored: {summary['error_phases']}")
+    if summary.get("submitted_unfinished"):
+        lines.append(f"{summary['passed_unfinished']} of the passes came from {summary['submitted_unfinished']} "
+                     "unfinished run(s) (budget exhausted or gave up)")
     lines.append(f"by language: {summary['by_language']}")
     lines.append(f"outcomes: {summary['categories']}; Kido status: {summary['kido_status']}")
     lines.append(f"model cost ${summary['model_cost_usd']} (per task {summary['model_cost_per_task_usd']}, "

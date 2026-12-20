@@ -172,7 +172,7 @@ class ProviderReasoningTests(unittest.TestCase):
         lines = sse({"choices": [{"delta": {"reasoning": "Think "}}]},
                     {"choices": [{"delta": {"reasoning": "more"}, "finish_reason": "length"}]})
         result, sent, chunks = self.stream(provider, lines)
-        self.assertEqual(result, {"content": "", "tool_calls": []})
+        self.assertEqual(result, {"content": "", "tool_calls": [], "provider_blocks": {"reasoning": "Think more"}})
         self.assertEqual(sent["reasoning"], {"effort": "low"})
         self.assertEqual(provider.last_finish_reason, "length")
         self.assertEqual(provider.last_reasoning, "Think more")
@@ -197,6 +197,83 @@ class ProviderReasoningTests(unittest.TestCase):
         with mock.patch("kido.providers.openai_compatible.httpx.post", return_value=response):
             self.assertEqual(provider.chat([{"role": "user", "content": "x"}]), "")
         self.assertEqual((provider.last_finish_reason, provider.last_reasoning), ("length", "long thought"))
+
+    def test_deepseek_reasoning_goes_back_in_its_own_field(self):
+        provider = OpenAICompatibleProvider("https://example.test/v1", "m")
+        turn, _, _ = self.stream(provider, sse(
+            {"choices": [{"delta": {"reasoning_content": "Read "}}]},
+            {"choices": [{"delta": {"reasoning_content": "a.py", "tool_calls": [
+                {"index": 0, "id": "c1", "function": {"name": "read_file", "arguments": "{}"}}]},
+                "finish_reason": "tool_calls"}]}))
+        self.assertEqual(turn["provider_blocks"], {"reasoning_content": "Read a.py"})
+        history = [{"role": "user", "content": "x"},
+                   {"role": "assistant", "content": None, "tool_calls": [], "provider_blocks": turn["provider_blocks"]},
+                   {"role": "tool", "tool_call_id": "c1", "content": "ok"}]
+        sent = provider._payload(history, False)
+        self.assertEqual(sent["messages"][1], {"role": "assistant", "content": None, "tool_calls": [],
+                                               "reasoning_content": "Read a.py"})
+        self.assertNotIn("provider_blocks", sent["messages"][1])
+        self.assertIn("provider_blocks", history[1])  # the engine's history is not changed
+
+    def test_openrouter_reasoning_details_are_merged_and_sent_back(self):
+        provider = OpenAICompatibleProvider("https://example.test/v1", "m")
+        turn, _, _ = self.stream(provider, sse(
+            {"choices": [{"delta": {"reasoning": "Plan", "reasoning_details": [
+                {"type": "reasoning.text", "text": "Plan", "index": 0, "signature": None}]}}]},
+            {"choices": [{"delta": {"reasoning": " it", "reasoning_details": [
+                {"type": "reasoning.text", "text": " it", "index": 0, "signature": "sig"}]}}]},
+            {"choices": [{"delta": {"reasoning_details": [
+                {"type": "reasoning.encrypted", "data": "xyz", "index": 1}]}, "finish_reason": "stop"}]}))
+        self.assertEqual(turn["provider_blocks"], {"reasoning": "Plan it", "reasoning_details": [
+            {"type": "reasoning.text", "text": "Plan it", "index": 0, "signature": "sig"},
+            {"type": "reasoning.encrypted", "data": "xyz", "index": 1}]})
+
+    def test_other_providers_blocks_are_not_sent(self):
+        provider = OpenAICompatibleProvider("https://example.test/v1", "m")
+        sent = provider._payload([{"role": "assistant", "content": "a", "provider_blocks": [{"type": "thinking"}]}], False)
+        self.assertEqual(sent["messages"], [{"role": "assistant", "content": "a"}])
+
+    def test_a_server_that_rejects_replayed_reasoning_gets_requests_without_it(self):
+        provider = OpenAICompatibleProvider("https://example.test/v1", "m")
+        history = [{"role": "user", "content": "x"},
+                   {"role": "assistant", "content": "{}", "provider_blocks": {"reasoning_content": "r"}},
+                   {"role": "user", "content": "y"}]
+        rejected = mock.Mock(status_code=400, text="Unknown field reasoning_content")
+        ok = mock.Mock(status_code=200)
+        ok.json.return_value = {"choices": [{"finish_reason": "stop", "message": {"content": "done"}}]}
+        sent = []
+        def post(url, json, **kwargs):
+            sent.append(json["messages"][1])
+            return rejected if len(sent) == 1 else ok
+        with mock.patch("kido.providers.openai_compatible.httpx.post", post):
+            self.assertEqual(provider.chat(history), "done")
+            self.assertEqual(provider.chat(history), "done")
+        self.assertEqual(sent, [{"role": "assistant", "content": "{}", "reasoning_content": "r"},
+                                {"role": "assistant", "content": "{}"}, {"role": "assistant", "content": "{}"}])
+
+    def test_engine_keeps_reasoning_with_each_reply(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        (Path(temp.name) / "a.txt").write_text("alpha\n", encoding="utf-8")
+        provider = OpenAICompatibleProvider("https://example.test/v1", "m")
+        replies = iter([
+            sse({"choices": [{"delta": {"reasoning_content": "look first", "tool_calls": [
+                {"index": 0, "id": "c1", "function": {"name": "read_file", "arguments": '{"path": "a.txt"}'}}]},
+                "finish_reason": "tool_calls"}]}),
+            sse({"choices": [{"delta": {"content": "Nothing to change."}, "finish_reason": "stop"}]})])
+        requests = []
+
+        @contextmanager
+        def fake_stream(verb, url, **kwargs):
+            requests.append(kwargs["json"]["messages"])
+            yield FakeStream(next(replies))
+
+        agent = KidoAgent(root=temp.name, provider=provider, tool_calling="native", lookup_client=False)
+        with mock.patch("kido.providers.openai_compatible.httpx.stream", fake_stream):
+            agent.run_structured("Check a.txt")
+        assistant = [m for m in requests[1] if m["role"] == "assistant"]
+        self.assertEqual(assistant[-1]["reasoning_content"], "look first")
+        self.assertNotIn("provider_blocks", assistant[-1])
 
     def test_unknown_effort_is_rejected(self):
         with self.assertRaises(ValueError):

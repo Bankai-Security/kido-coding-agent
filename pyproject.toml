@@ -7,7 +7,7 @@ name = "kido-cli"
 version = "0.6.0"
 description = "Local agentic coding assistant"
 requires-python = ">=3.10"
-dependencies = ["httpx", "rich", "prompt-toolkit>=3.0", "tomli>=1.1; python_version < '3.11'"]
+dependencies = ["packaging>=23", "semantic-version>=2.10", "httpx", "rich", "prompt-toolkit>=3.0", "tomli>=1.1; python_version < '3.11'"]
 
 [project.optional-dependencies]
 server = ["starlette>=0.40", "uvicorn>=0.27"]

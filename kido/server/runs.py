@@ -132,6 +132,7 @@ class Run:
         self.event_offset = 0
         self.spec = None
         self.resume_data = None
+        self.reviewer_model = None
         self.self_review = True
         self.note = None
 
@@ -301,11 +302,12 @@ class RunManager:
             run = Run(mode, policy, body.get("model"), budget)
             self.runs[run.id] = run
         repo = dict(repo)
+        run.reviewer_model = body.get("reviewer_model")
         run.self_review = body.get("self_review", True) is not False
         if mode != "interactive":
             # Everything needed to start the run again, except the token, which never touches the disk.
             run.spec = {"id": run.id, "mode": mode, "policy": policy.to_dict(), "model": run.model, "budget": budget,
-                        "self_review": run.self_review, "goal": goal, "evidence": body.get("evidence"),
+                        "self_review": run.self_review, "reviewer_model": run.reviewer_model, "goal": goal, "evidence": body.get("evidence"),
                         "history": body.get("history"),
                         "repo": {key: repo.get(key) for key in ("clone_url", "ref", "sha")}}
             self._save_checkpoint(run)
@@ -338,11 +340,15 @@ class RunManager:
             self._save_checkpoint(run)
             if run.resume_data is not None:
                 run.emit("resumed", {"step": run.resume_data.get("step")})
+            reviewer = self.provider_factory(run.reviewer_model) if run.self_review and run.reviewer_model else None
+            # Opt-in by the operator (KIDO_SANDBOX_IMAGE): run_command in a throwaway container per run.
+            from kido.tools.executors import executor_from_env
+            executor = executor_from_env(workspace)
             result = run_task(workspace, goal, evidence=evidence, policy=run.policy, provider=provider,
                               budget=run.budget, model=run.model, on_event=run.emit, cancel_event=run.cancel_event,
-                              history=history, self_review=run.self_review,
+                              history=history, self_review=run.self_review, reviewer_provider=reviewer,
                               checkpoint=(lambda snapshot: self._save_checkpoint(run, snapshot)) if run.spec else None,
-                              resume=run.resume_data)
+                              resume=run.resume_data, command_executor=executor)
             self._finish(run, result)
         except RunError as error:
             if run.resume_data is not None and getattr(run, "automatic", False) and not run.cancel_event.is_set():
@@ -405,6 +411,7 @@ class RunManager:
             except (OSError, ValueError, KeyError, TypeError):
                 continue
             run.spec, run.resume_data, run.head_sha = spec, data.get("agent"), data.get("head_sha")
+            run.reviewer_model = spec.get("reviewer_model")
             run.self_review = spec.get("self_review", True)
             run.created = data.get("created", run.created)
             run.event_offset = int(data.get("next_event_id") or 0) + RESUME_EVENT_GAP

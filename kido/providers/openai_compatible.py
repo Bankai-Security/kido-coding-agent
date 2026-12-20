@@ -4,6 +4,10 @@ from kido.providers.base import ModelProvider, ToolsUnsupported
 from kido.providers.retry import with_retries
 
 
+class ReasoningRejected(Exception):
+    """The server refused an assistant message that carried the model's earlier reasoning."""
+
+
 # OpenRouter's reasoning effort levels; which ones a model honours varies, OpenRouter maps the rest.
 REASONING_EFFORTS={"max","xhigh","high","medium","low","minimal","none"}
 
@@ -26,6 +30,11 @@ class OpenAICompatibleProvider(ModelProvider):
         # "length" means the output limit cut it off, often while the model was still reasoning.
         self.last_finish_reason=None
         self.last_reasoning=""
+        # The reasoning of the last reply, in the fields the server used, to send back on the next
+        # request (see _messages). DeepSeek rejects a tool-calling request that leaves it out, and
+        # OpenRouter needs it for the model to keep its train of thought across tool calls.
+        self.last_replay=None
+        self.replay_reasoning=True
         # OpenRouter shows this name in its dashboard and activity log.
         self.extra_headers={"X-Title":"Kido"} if "openrouter.ai" in self.endpoint else {}
         # Rate limits, overload and dropped connections are retried (see kido.providers.retry).
@@ -34,18 +43,38 @@ class OpenAICompatibleProvider(ModelProvider):
         self.last_retries=0
         self.should_stop=self.on_retry=None
 
+    def _messages(self, messages):
+        """Wire messages: each assistant reply carries back the reasoning it was generated with.
+
+        The engine keeps it in ``provider_blocks``, opaque to it. A list there is another provider's
+        format (Claude's content blocks) and is not sent."""
+        wire=[]
+        for message in messages:
+            if "provider_blocks" not in message:
+                wire.append(message)
+                continue
+            blocks=message.get("provider_blocks")
+            message={k:v for k,v in message.items() if k!="provider_blocks"}
+            if self.replay_reasoning and message.get("role")=="assistant" and isinstance(blocks,dict):
+                message.update(blocks)
+            wire.append(message)
+        return wire
+
     def _payload(self, messages, stream, **extra):
-        payload={"model":self.model,"messages":messages,**extra,"stream":stream,"temperature":self.temperature}
+        payload={"model":self.model,"messages":self._messages(messages),**extra,"stream":stream,"temperature":self.temperature}
         if self.max_tokens: payload["max_tokens"]=int(self.max_tokens)
         if getattr(self,"reasoning_effort",None): payload["reasoning"]={"effort":self.reasoning_effort}
         if stream and self.stream_usage: payload["stream_options"]={"include_usage":True}
-        self.last_finish_reason,self.last_reasoning=None,""
+        self.last_finish_reason,self.last_reasoning,self.last_replay=None,"",None
         return payload
 
-    def _read_choice(self, choice, reasoning, on_chunk):
+    def _read_choice(self, choice, reasoning, on_chunk, replay):
         """Note a streamed choice's finish reason and reasoning; returns its delta."""
         if choice.get("finish_reason"): self.last_finish_reason=choice["finish_reason"]
         delta=choice.get("delta") or {}
+        for field in ("reasoning","reasoning_content"):
+            if delta.get(field): replay.setdefault("field",field)
+        merge_details(replay.setdefault("details",[]),delta.get("reasoning_details"))
         thought=delta.get("reasoning") or delta.get("reasoning_content") or ""
         if thought:
             reasoning.append(thought)
@@ -58,27 +87,56 @@ class OpenAICompatibleProvider(ModelProvider):
         message=choice["message"]
         self.last_finish_reason=choice.get("finish_reason")
         self.last_reasoning=message.get("reasoning") or message.get("reasoning_content") or ""
+        field="reasoning_content" if message.get("reasoning_content") and not message.get("reasoning") else "reasoning"
+        self._keep_replay(field,self.last_reasoning,message.get("reasoning_details"))
         return message
 
+    def _keep_replay(self, field, text, details):
+        replay={}
+        if text: replay[field or "reasoning"]=text
+        if details: replay["reasoning_details"]=details
+        self.last_replay=replay or None
+
     def chat(self, messages, structured=False, stream=False, on_chunk=None):
-        return with_retries(self, lambda: self._chat_once(messages, structured, stream, on_chunk))
+        return self._replaying(lambda: with_retries(self, lambda: self._chat_once(messages, structured, stream, on_chunk)))
 
     def chat_tools(self, messages, tools, stream=False, on_chunk=None):
-        """Native function calling. Returns {content, tool_calls:[{id, name, arguments}]}."""
-        return with_retries(self, lambda: self._chat_tools_once(messages, tools, stream, on_chunk))
+        """Native function calling. Returns {content, tool_calls:[{id, name, arguments}]}, plus
+        provider_blocks (the reasoning to send back with this reply) when the model reasoned."""
+        turn=self._replaying(lambda: with_retries(self, lambda: self._chat_tools_once(messages, tools, stream, on_chunk)))
+        if self.last_replay: turn["provider_blocks"]=self.last_replay
+        return turn
+
+    def _replaying(self, request):
+        """A server that refuses replayed reasoning gets requests without it from then on."""
+        try:
+            return request()
+        except ReasoningRejected:
+            self.replay_reasoning=False
+            return request()
+
+    def _check(self, response, payload, tools=False):
+        if response.status_code==400 and self.replay_reasoning and "reasoning" in response.text.lower() and any(
+                key in message for message in payload["messages"] if message.get("role")=="assistant"
+                for key in ("reasoning","reasoning_content","reasoning_details")):
+            raise ReasoningRejected(response.text[:200])
+        if tools: _raise_for_tools(response)
+        else: response.raise_for_status()
 
     def _chat_once(self, messages, structured, stream, on_chunk):
         payload=self._payload(messages, stream, **({"response_format":{"type":"json_object"}} if structured else {}))
         headers={**getattr(self,"extra_headers",{}),**({"Authorization":f"Bearer {self.api_key}"} if self.api_key else {})}
         if not stream:
             response=httpx.post(self.endpoint,json=payload,headers=headers,timeout=self.timeout)
-            response.raise_for_status()
+            self._check(response,payload)
             body=response.json()
             self.last_usage=_usage(body.get("usage"))
             return self._read_message(body)["content"]
-        pieces,reasoning=[],[]
+        pieces,reasoning,replay=[],[],{}
         with httpx.stream("POST",self.endpoint,json=payload,headers=headers,timeout=self.timeout) as response:
-            response.raise_for_status()
+            if response.status_code>=400:
+                response.read()
+            self._check(response,payload)
             for line in response.iter_lines():
                 if not line or not line.startswith("data:"): continue
                 data=line[5:].strip()
@@ -86,10 +144,11 @@ class OpenAICompatibleProvider(ModelProvider):
                 item=json.loads(data)
                 if item.get("usage"): self.last_usage=_usage(item["usage"])
                 if not item.get("choices"): continue
-                piece=self._read_choice(item["choices"][0],reasoning,on_chunk).get("content") or ""
+                piece=self._read_choice(item["choices"][0],reasoning,on_chunk,replay).get("content") or ""
                 pieces.append(piece)
                 if on_chunk and piece: on_chunk(piece)
         self.last_reasoning="".join(reasoning)
+        self._keep_replay(replay.get("field"),self.last_reasoning,replay.get("details"))
         return "".join(pieces)
 
     def _chat_tools_once(self, messages, tools, stream, on_chunk):
@@ -97,18 +156,18 @@ class OpenAICompatibleProvider(ModelProvider):
         headers={**getattr(self,"extra_headers",{}),**({"Authorization":f"Bearer {self.api_key}"} if self.api_key else {})}
         if not stream:
             response=httpx.post(self.endpoint,json=payload,headers=headers,timeout=self.timeout)
-            _raise_for_tools(response)
+            self._check(response,payload,tools=True)
             body=response.json()
             self.last_usage=_usage(body.get("usage"))
             message=self._read_message(body)
             return {"content":message.get("content") or "","tool_calls":[
                 {"id":call.get("id") or f"call_{i}","name":call["function"]["name"],
                  "arguments":call["function"].get("arguments") or "{}"} for i,call in enumerate(message.get("tool_calls") or [])]}
-        content,calls,reasoning=[],{},[]
+        content,calls,reasoning,replay=[],{},[],{}
         with httpx.stream("POST",self.endpoint,json=payload,headers=headers,timeout=self.timeout) as response:
             if response.status_code>=400:
                 response.read()
-            _raise_for_tools(response)
+            self._check(response,payload,tools=True)
             for line in response.iter_lines():
                 if not line or not line.startswith("data:"): continue
                 data=line[5:].strip()
@@ -116,7 +175,7 @@ class OpenAICompatibleProvider(ModelProvider):
                 item=json.loads(data)
                 if item.get("usage"): self.last_usage=_usage(item["usage"])
                 if not item.get("choices"): continue
-                delta=self._read_choice(item["choices"][0],reasoning,on_chunk)
+                delta=self._read_choice(item["choices"][0],reasoning,on_chunk,replay)
                 piece=delta.get("content") or ""
                 if piece:
                     content.append(piece)
@@ -130,6 +189,7 @@ class OpenAICompatibleProvider(ModelProvider):
                         slot["arguments"]+=function["arguments"]
                         if on_chunk: on_chunk(function["arguments"])
         self.last_reasoning="".join(reasoning)
+        self._keep_replay(replay.get("field"),self.last_reasoning,replay.get("details"))
         return {"content":"".join(content),"tool_calls":[
             {"id":slot["id"] or f"call_{index}","name":slot["name"],"arguments":slot["arguments"] or "{}"}
             for index,slot in sorted(calls.items())]}
@@ -152,6 +212,23 @@ def normalize_endpoint(endpoint):
     return url+"/v1/chat/completions"
 
 
+def merge_details(details, chunk):
+    """Accumulate streamed reasoning_details (OpenRouter): a piece with the index and type of the
+    previous item continues it, so its text is appended; anything else starts a new item."""
+    for piece in chunk or []:
+        if not isinstance(piece, dict):
+            continue
+        last=details[-1] if details else None
+        if last is not None and piece.get("index",0)==last.get("index",0) and piece.get("type")==last.get("type"):
+            for key,value in piece.items():
+                if key in {"text","summary","data"} and isinstance(value,str):
+                    last[key]=(last.get(key) or "")+value
+                elif value is not None and last.get(key) is None:
+                    last[key]=value
+        else:
+            details.append(dict(piece))
+
+
 def _usage(usage):
     if not usage:
         return None
@@ -160,6 +237,8 @@ def _usage(usage):
     if isinstance(usage.get("cost"),(int,float)): result["cost"]=float(usage["cost"])
     details=usage.get("prompt_tokens_details") or {}
     if isinstance(details.get("cached_tokens"),int): result["cache_read_tokens"]=details["cached_tokens"]
+    # DeepSeek's own API reports cache hits at the top level.
+    elif isinstance(usage.get("prompt_cache_hit_tokens"),int): result["cache_read_tokens"]=usage["prompt_cache_hit_tokens"]
     return result
 
 

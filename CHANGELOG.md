@@ -1,6 +1,28 @@
 # Changelog
 
 ## Unreleased
+- `run_command` for every kind of run, not just benchmarks:
+  - Interactive CLI: shell commands in the workspace, each one approved by the user.
+  - Headless runs and `kido serve`: opt-in with `KIDO_SANDBOX_IMAGE` (an image, or `devcontainer`). Each run
+    gets a throwaway Docker or Podman container with no network by default; Kido's edits are copied in
+    before every command and nothing comes back. The Python API takes `command_executor=`.
+- Regression tests: `verify_regression_test` runs a test with Kido's fix and with its non-test changes
+  undone, and reports it verified only when it fails without the fix and passes with it. Runs that can
+  execute commands are asked once to add one; the result is in `RunResult.regression_test` and the PR text.
+- Working memory: `update_notes` keeps the agent's plan, confirmed facts and failed attempts. The latest
+  notes are never compacted, history size now counts tool-call arguments, and old edits' file content is
+  replaced by a note once the edit is out of the recent window.
+- Localization: stack frames resolved to repository files, and failing tests mapped to the code they
+  exercise, lead the repository brief. The import-following from the benchmark's test discovery now lives
+  in `kido.agent.localize`.
+- `revert_changes`, plus a nudge to revert and change hypothesis after three failing fixes in a row.
+- `run_task(attempts=N)` and `python -m kido.bench.security --attempts N`: several independent fixes, the
+  best kept by Kido's own checks only (never the grader).
+- History compaction trims in one batch down to 60% of `history_char_budget` instead of every step, which
+  keeps the prompt cache valid for longer. DeepSeek's `prompt_cache_hit_tokens` is now read; `usage` gains
+  `cache_hit_rate` and `compactions`.
+- A tool that fails with a reason (for example `run_tests` with no test command) now shows that reason to
+  the model; it used to see only `{"success": false}`.
 - External security benchmarks: `python -m kido.bench.security` runs Kido on PatchEval-Verified (230 CVEs in
   Go, JavaScript and Python) and Vul4J (79 Java vulnerabilities with PoV tests). Each patch is graded by
   the benchmark's own exploit test in Modal Sandboxes (optional `bench` extra).

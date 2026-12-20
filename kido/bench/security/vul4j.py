@@ -67,7 +67,7 @@ def task(row, image=DEFAULT_IMAGE):
     evidence = (f"Security finding: {row.get('cve_id') or row['vul_id']} ({cwe}) in {row.get('repo_slug')}.\n"
                 f"Failing proof-of-vulnerability tests:\n{tests}")
     return {"benchmark": NAME, "id": row["vul_id"], "goal": GOAL.format(cve=row.get("cve_id") or row["vul_id"], cwe=cwe),
-            "evidence": evidence, "language": "Java", "image": image, "cve": row.get("cve_id")}
+            "evidence": evidence, "pov_tests": failing_tests(row), "language": "Java", "image": image, "cve": row.get("cve_id")}
 
 
 def checkout_dir(task):

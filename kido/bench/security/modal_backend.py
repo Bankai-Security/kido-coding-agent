@@ -11,13 +11,17 @@ its step ends, so nothing is left running (and billed) after a crash of this pro
 
 import io
 import json
+import re
+import shlex
 import tarfile
 import tempfile
 import threading
 import time
 from pathlib import Path
 
-from kido.bench.security.common import RESULT_MARKER, solve
+from kido.bench.security import patcheval
+from kido.bench.security.project_checks import Project, changed_paths
+from kido.bench.security.common import RESULT_MARKER, solve, workspace_diff
 
 KIDO_ROOT = Path(__file__).resolve().parents[3]
 APP_NAME = "kido-security-bench"
@@ -62,10 +66,12 @@ def extract(tarball, target):
 class LocalAgent:
     """Runs Kido in this process, on a temporary copy of the project. Needs KIDO_API_KEY locally."""
 
-    def run_agent(self, task, tarball, settings):
+    def run_agent(self, task, tarball, settings, validate=None, commands=None):
         with tempfile.TemporaryDirectory(prefix="kido-security-") as temp:
             workspace = extract(tarball, Path(temp) / "repo")
-            record = solve(task, workspace, settings=settings)
+            record = solve(task, workspace, settings=settings,
+                           validate=(lambda root: validate(workspace_diff(root))) if validate else None,
+                           command_request=commands)
         record["sandbox_usd"] = 0.0
         return record
 
@@ -107,8 +113,15 @@ class ModalBackend:
 
     # -- one container, one step ------------------------------------------------------------------------
     def _sandbox(self, image, cpu, memory, timeout, network=True, **extra):
+        idle_timeout = extra.pop("idle_timeout", IDLE_TIMEOUT)
         return self.modal.Sandbox.create(app=self.app, image=image, cpu=cpu, memory=memory, timeout=timeout,
-                                         idle_timeout=IDLE_TIMEOUT, block_network=not network, **extra)
+                                         idle_timeout=idle_timeout, block_network=not network, **extra)
+
+    def _outbound_domains(self, domains):
+        if hasattr(self.modal, "OutboundPolicy"):
+            return {"outbound_policy": self.modal.OutboundPolicy(routes=[
+                self.modal.OutboundRoute.tls(domains=list(domains)), self.modal.OutboundRoute.any().block()])}
+        return {"outbound_domain_allowlist": list(domains)}
 
     def _write(self, sandbox, path, content):
         directory = path.rsplit("/", 1)[0] or "/"
@@ -148,32 +161,187 @@ class ModalBackend:
             sandbox.terminate()
         return {"code": code, "stdout": stdout, "stderr": stderr, "seconds": time.monotonic() - started}
 
+    def _project_check(self, source, patch, check, costs):
+        from kido.bench.security.runner import sandbox_cost
+
+        started = time.monotonic()
+        sandbox = self._sandbox(self.image(check.image), 2, 4096, 600,
+                                **self._outbound_domains(check.domains))
+        try:
+            self._write(sandbox, "/tmp/project.tgz", source)
+            prepare = "mkdir /tmp/kido-check && cd /tmp/kido-check && tar xzf /tmp/project.tgz"
+            if patch is not None:
+                self._write(sandbox, "/tmp/change.diff", patch)
+                prepare += " && git apply /tmp/change.diff"
+            cwd = "cd " + shlex.quote("/tmp/kido-check/" + check.root)
+            if check.setup:
+                prepare += " && " + cwd + " && " + check.setup
+            if check.java_tests:
+                # Require fresh JUnit reports, including for reactor builds that tolerate zero matching tests.
+                report_dir = r"\( -path '*/target/surefire-reports/*' -o -path '*/build/test-results/test/*' \)"
+                report_names = " -o ".join("-name " + shlex.quote("TEST-" + name + ".xml") for name in check.java_tests)
+                reports = "find . -type f " + report_dir + r" \( " + report_names + r" \)"
+                prepare += " && " + cwd + " && " + reports + " -delete"
+            for stage, command in (("setup", prepare), ("check", cwd + " && " + check.command)):
+                script = ("(" + command + ") > /tmp/check.log 2>&1; rc=$?; "
+                          "if [ \"$rc\" != 0 ]; then grep -m1 -A12 -E "
+                          "'(\\.java:|--- FAIL:|^FAIL |^FAILED |AssertionError|^E +)' "
+                          "/tmp/check.log | head -c 2200; fi; tail -c 1600 /tmp/check.log; exit $rc")
+                code, stdout, stderr = self._run(sandbox, script, timeout=300)
+                log = (stdout + stderr).strip()
+                if code:
+                    infra_error = re.search(r"Could not transfer artifact|network is unreachable|Could not resolve host|"
+                                            r"EAI_AGAIN|TLS handshake timeout|Temporary failure in name resolution",
+                                            log, re.I)
+                    status = "unavailable" if stage == "setup" or patch is None or infra_error else "failed"
+                    return {"status": status, "diagnostics": log[-4000:], "check": check.label, "phase": stage}
+            if check.java_tests:
+                code, output, _ = self._run(sandbox, cwd + " && " + reports +
+                                            r" -exec grep -h -m1 '<testsuite ' {} \; | cut -c1-4096", timeout=30)
+                ran = set()
+                for header in output.splitlines():
+                    attrs = dict(re.findall(r'''\b(name|tests|skipped)="([^"]*)"''', header))
+                    total, skipped = attrs.get("tests", ""), attrs.get("skipped", "0")
+                    if total.isdecimal() and skipped.isdecimal() and int(total) > int(skipped):
+                        ran.add(attrs.get("name"))
+                if code or not set(check.java_tests).issubset(ran):
+                    return {"status": "unavailable", "diagnostics": "Missing executed tests in JUnit reports",
+                            "check": check.label}
+            if "[no tests to run]" in log or "[no test files]" in log or "No tests found" in log:
+                return {"status": "unavailable", "diagnostics": "No tests ran", "check": check.label}
+            return {"status": "passed", "check": check.label}
+        finally:
+            sandbox.terminate()
+            costs.append(sandbox_cost(time.monotonic() - started, 2, 4096))
+
+    def _validator(self, task, tarball, costs):
+        from kido.bench.security.runner import sandbox_cost
+
+        source = tarball
+        project = None
+        baselines = {}
+        java = task["benchmark"] == "vul4j"
+
+        def validate(patch):
+            nonlocal source, project
+            if project is None:
+                if not java:
+                    step = self.execute(task["image"], patcheval.project_tests_archive(task), binary=True,
+                                        network=False)
+                    costs.append(sandbox_cost(step["seconds"], 1, 2048))
+                    if step["code"]:
+                        return {"status": "unavailable", "diagnostics": "Could not export committed project files"}
+                    source = step["stdout"]
+                project = Project(source, java_sources=java)
+            paths = changed_paths(patch)
+            checks = project.java(paths, task.get("pov_tests", [task.get("evidence", "")])) if java else project.focused(paths, task["language"])
+            if not checks:
+                return {"status": "unavailable", "diagnostics": "No matching project check for the edited files"}
+            results = []
+            for check in checks:
+                if check not in baselines:
+                    baselines[check] = self._project_check(source, None, check, costs)
+                if baselines[check]["status"] != "passed":
+                    if java and not check.java_tests:
+                        return {**baselines[check], "phase": "baseline", "status": "unavailable"}
+                    results.append({**baselines[check], "phase": "baseline", "status": "unavailable"})
+                    continue
+                result = self._project_check(source, patch, check, costs)
+                results.append(result)
+                if result["status"] == "failed" or (java and not check.java_tests and result["status"] != "passed"):
+                    return result
+            unavailable = next((r for r in results if r["status"] == "unavailable"), None)
+            return unavailable or {"status": "passed", "checks": [r["check"] for r in results]}
+
+        return validate
+
+    def _worker_with_validation(self, sandbox, validate, commands=None):
+        process = sandbox.exec("python", "-m", "kido.bench.security.worker", "/work/task.json", "/work/repo",
+                               timeout=self.agent_timeout - 60)
+        errors = []
+        reader = threading.Thread(target=lambda: errors.append(process.stderr.read()))
+        reader.start()
+        result = []
+        pending = ""
+        try:
+            for chunk in process.stdout:
+                pending += chunk
+                while "\n" in pending:
+                    line, pending = pending.split("\n", 1)
+                    if line.startswith("KIDO_VALIDATE "):
+                        try:
+                            check = validate(json.loads(line[len("KIDO_VALIDATE "):]))
+                        except Exception as error:
+                            check = {"status": "unavailable", "diagnostics": str(error)[:2000]}
+                        process.stdin.write((json.dumps(check) + "\n").encode())
+                        process.stdin.drain()
+                    elif line.startswith("KIDO_EXEC ") and commands is not None:
+                        try:
+                            outcome = commands(json.loads(line[len("KIDO_EXEC "):]))
+                        except Exception as error:
+                            outcome = {"error": f"{type(error).__name__}: {error}"[:2000]}
+                        process.stdin.write((json.dumps(outcome) + "\n").encode())
+                        process.stdin.drain()
+                    elif line.startswith(RESULT_MARKER):
+                        result.append(line)
+            code = process.wait()
+        finally:
+            reader.join()
+        return code, "\n".join(result), "".join(errors)
+
     def run_agent(self, task, tarball, settings):
-        if self.local:
-            return self.local.run_agent(task, tarball, settings)
+        from kido.bench.security.runner import sandbox_cost
+
+        costs = []
+        validate = None
+        if task.get("benchmark") in {"patcheval", "vul4j"}:
+            validate = self._validator(task, tarball, costs)
+        environment = None
+        environment_costs = []
+        if settings.get("commands"):
+            from kido.bench.security.environment import TaskEnvironment
+            environment = TaskEnvironment(self, task, environment_costs, lifetime=self.agent_timeout)
+        try:
+            if self.local:
+                record = self.local.run_agent(task, tarball, settings, validate,
+                                              environment.run if environment else None)
+                record["sandbox_usd"] += sum(costs)
+            else:
+                record = self._run_agent_in_modal(task, tarball, settings, validate, environment, costs)
+        finally:
+            if environment is not None:
+                environment.close()  # billed into environment_costs
+        if environment is not None:
+            record["sandbox_usd"] += sum(environment_costs)
+            record["commands_run"] = environment.commands
+            record["environment_restarts"] = environment.restarts
+        return record
+
+    def _run_agent_in_modal(self, task, tarball, settings, validate, environment, costs):
         from kido.bench.security.runner import sandbox_cost
 
         started = time.monotonic()
         extra = {"secrets": [self.modal.Secret.from_name(self.secret_name)]}
         if self.egress_lock:
             # The agent container can reach the model API and nothing else: no advisories, no upstream fix.
-            modal = self.modal
-            if hasattr(modal, "OutboundPolicy"):
-                extra["outbound_policy"] = modal.OutboundPolicy(routes=[
-                    modal.OutboundRoute.tls(domains=[MODEL_DOMAIN]), modal.OutboundRoute.any().block()])
-            else:  # Modal clients before the route-based policy
-                extra["outbound_domain_allowlist"] = [MODEL_DOMAIN]
+            extra.update(self._outbound_domains([MODEL_DOMAIN]))
         sandbox = self._sandbox(self.kido_image(), self.agent_cpu, self.agent_memory, self.agent_timeout, **extra)
         try:
             self._write(sandbox, "/work/project.tar.gz", tarball)
-            self._write(sandbox, "/work/task.json", json.dumps({"task": task, "settings": settings}))
+            self._write(sandbox, "/work/task.json", json.dumps({"task": task, "settings": settings, "validate": bool(validate),
+                                                               "commands": environment is not None}))
             code, _, stderr = self._run(sandbox, "mkdir -p /work/repo && tar -xzf /work/project.tar.gz -C /work/repo "
                                                  "&& rm /work/project.tar.gz")
             if code != 0:
                 raise RuntimeError(f"unpacking the project failed: {stderr[-2000:]}")
-            code, stdout, stderr = self._run(sandbox, "cd /work && python -m kido.bench.security.worker "
-                                                      "/work/task.json /work/repo",
-                                             timeout=self.agent_timeout - 60)
+            if validate or environment:
+                code, stdout, stderr = self._worker_with_validation(
+                    sandbox, validate or (lambda patch: {"status": "unavailable"}),
+                    environment.run if environment else None)
+            else:
+                code, stdout, stderr = self._run(sandbox, "cd /work && python -m kido.bench.security.worker "
+                                                          "/work/task.json /work/repo",
+                                                 timeout=self.agent_timeout - 60)
         finally:
             sandbox.terminate()
         lines = [line for line in stdout.splitlines() if line.startswith(RESULT_MARKER)]
@@ -182,5 +350,5 @@ class ModalBackend:
         record = json.loads(lines[-1][len(RESULT_MARKER):])
         record["agent_log"] = stderr[-6000:]
         seconds = time.monotonic() - started
-        record["sandbox_usd"] = sandbox_cost(seconds, self.agent_cpu, self.agent_memory)
+        record["sandbox_usd"] = sandbox_cost(seconds, self.agent_cpu, self.agent_memory) + sum(costs)
         return record

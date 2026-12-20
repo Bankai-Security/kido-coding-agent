@@ -25,23 +25,39 @@ def _add_run_arguments(parser):
     pick.add_argument("--limit", type=int, help="Only the first N tasks")
     model = parser.add_argument_group("model")
     model.add_argument("--model", default=common.DEFAULT_MODEL, help=f"OpenRouter model (default {common.DEFAULT_MODEL})")
+    model.add_argument("--reviewer-model", help="Optional separate OpenRouter model for patch review")
+    model.add_argument("--reviewer-provider-order", default="", help="Optional provider order for the reviewer")
     model.add_argument("--provider-order", default=",".join(common.DEFAULT_PROVIDER_ORDER),
                        help="OpenRouter providers to use, in order (default deepinfra). Empty: let OpenRouter route")
     model.add_argument("--allow-fallbacks", action="store_true",
                        help="Let OpenRouter fall back to providers outside --provider-order")
     model.add_argument("--reasoning-effort", help="OpenRouter reasoning effort (default: the model's own)")
-    model.add_argument("--max-total-tokens", type=int, default=common.DEFAULT_BUDGET["max_total_tokens"],
-                       help="Token cap per task (default %(default)s)")
+    model.add_argument("--max-total-tokens", type=int,
+                       help=f"Token cap per task (default {common.DEFAULT_BUDGET['max_total_tokens']}, "
+                            f"{common.COMMAND_BUDGET['max_total_tokens']} with --commands)")
+    model.add_argument("--max-steps", type=int,
+                       help=f"Agent step cap per task (default {common.DEFAULT_BUDGET['max_steps']}, "
+                            f"{common.COMMAND_BUDGET['max_steps']} with --commands)")
+    model.add_argument("--commands", action="store_true",
+                       help="Give Kido run_command: shell commands in a network-less copy of the task's container, "
+                            "with the grading files and Git history removed (PatchEval only)")
+    model.add_argument("--attempts", type=int, default=1,
+                       help="Up to this many independent fixes per task, keeping the best by Kido's own checks "
+                            "(never the grader). Stops early when one passes them all. Multiplies cost (default 1)")
     model.add_argument("--max-cost", type=float, default=5.0,
                        help="Stop starting new tasks once model spend reaches this many USD (default 5; 0 = no cap)")
     model.add_argument("--no-review", action="store_true", help="Skip Kido's self-review pass")
     model.add_argument("--submit-any-diff", action="store_true",
-                       help="Submit the workspace diff whatever Kido's status (default: only completed runs)")
+                       help="Submit the workspace diff whatever Kido's status, even guard_rejected or error")
+    model.add_argument("--only-finished", action="store_true",
+                       help="Submit only runs that completed (default: also runs that ran out of budget or gave "
+                            "up with a change that passes Kido's own checks)")
     infra = parser.add_argument_group("containers")
     infra.add_argument("--concurrency", type=int, default=4, help="Tasks in parallel (default 4)")
     infra.add_argument("--local-agent", action="store_true",
                        help="Run Kido in this process instead of a Modal container (needs KIDO_API_KEY here)")
-    infra.add_argument("--agent-timeout", type=int, default=1800, help="Agent container lifetime, seconds")
+    infra.add_argument("--agent-timeout", type=int,
+                       help="Agent container lifetime, seconds (default 1800, 3600 with --commands; times --attempts)")
     infra.add_argument("--no-egress-lock", action="store_true",
                        help="Let the agent container reach any host (default: only openrouter.ai)")
     infra.add_argument("--app", default="kido-security-bench", help="Modal app name")
@@ -71,16 +87,25 @@ def build_parser():
 
 def settings_from(args):
     order = [p.strip() for p in args.provider_order.split(",") if p.strip()]
-    return {"model": args.model, "provider_order": order, "allow_fallbacks": args.allow_fallbacks,
+    return {"reviewer_model": args.reviewer_model,
+            "reviewer_provider_order": [p.strip() for p in args.reviewer_provider_order.split(",") if p.strip()],
+            "model": args.model, "provider_order": order, "allow_fallbacks": args.allow_fallbacks,
             "reasoning_effort": args.reasoning_effort, "self_review": not args.no_review,
-            "submit_any_diff": args.submit_any_diff, "policy": "remediation",
-            "budget": {"max_total_tokens": args.max_total_tokens}}
+            "submit_any_diff": args.submit_any_diff, "submit_unfinished": not args.only_finished,
+            "policy": "remediation", "commands": args.commands, "attempts": max(1, args.attempts),
+            "budget": {key: value for key, value in (("max_total_tokens", args.max_total_tokens),
+                                                     ("max_steps", args.max_steps)) if value is not None}}
+
+
+def effective_budget(args):
+    return {**(common.COMMAND_BUDGET if args.commands else common.DEFAULT_BUDGET), **settings_from(args)["budget"]}
 
 
 def make_backend(args):
     from kido.bench.security.modal_backend import ModalBackend
     return ModalBackend(app_name=args.app, secret_name=args.secret, local_agent=args.local_agent,
-                        agent_timeout=args.agent_timeout, egress_lock=not args.no_egress_lock)
+                        agent_timeout=args.agent_timeout or (3600 if args.commands else 1800) * max(1, args.attempts),
+                        egress_lock=not args.no_egress_lock)
 
 
 def load_tasks(args, backend_factory):
@@ -126,6 +151,9 @@ def main(argv=None):
             backend.append(make_backend(args))
         return backend[0]
 
+    if args.commands and args.command != "patcheval":
+        raise SystemExit("--commands supports PatchEval only: a Vul4J container needs the network to fetch the "
+                         "project's dependencies, and with it a command could fetch the fixed release")
     tasks = load_tasks(args, backend_factory)
     settings = settings_from(args)
     max_cost = args.max_cost or None
@@ -135,10 +163,15 @@ def main(argv=None):
             print(f"grader control '{args.control}': no model calls")
         else:
             print(f"model {settings['model']} via OpenRouter, providers {settings['provider_order'] or 'any'}"
-                  f"{' with fallbacks' if args.allow_fallbacks else ''}; at most {args.max_total_tokens} tokens "
-                  f"per task; spend cap {'$' + str(max_cost) if max_cost else 'none'}")
+                  f"{' with fallbacks' if args.allow_fallbacks else ''}; at most {effective_budget(args)['max_total_tokens']} "
+                  f"tokens and {effective_budget(args)['max_steps']} steps per task; spend cap {'$' + str(max_cost) if max_cost else 'none'}")
             print(f"agent: {'this process' if args.local_agent else 'Modal container'}"
                   f"{'' if args.local_agent or args.no_egress_lock else ' (network: openrouter.ai only)'}")
+            if args.commands:
+                print("commands: run_command in a network-less copy of each task's container")
+            if args.attempts > 1:
+                print(f"attempts: up to {args.attempts} per task, each with the budget above; cost can grow "
+                      f"up to {args.attempts}x")
         print(f"{args.concurrency} in parallel; results in {args.out}")
         return 0
     if args.command == "vul4j":
