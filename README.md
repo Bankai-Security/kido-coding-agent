@@ -379,7 +379,7 @@ endpoint, model or API key.
 | `max_protocol_errors` | `2` | Consecutive malformed model replies before giving up (headless default: 3) |
 | `context_budget` | `6000` | Characters of retrieved code excerpts added to a request (headless default: 3000) |
 | `lookups` | `true` | Enable OSV and package-registry lookups (see [Security Model](#security-model)) |
-| `tool_calling` | `auto` | `auto` (native for `openai`/`openrouter`, JSON otherwise), `native` or `json` |
+| `tool_calling` | `auto` | `auto` (native for `openai`/`openrouter`/`anthropic`, JSON otherwise), `native` or `json` |
 | `session_persistence` | `true` | Store conversations locally |
 | `price_input` / `price_output` | none | Dollars per million prompt and completion tokens, for `usage.cost_usd`. Not read from a workspace `.kido.toml` in headless runs |
 | `price_cache_read` / `price_cache_write` | `price_input` | Dollars per million prompt tokens read from or written to a provider's cache |
