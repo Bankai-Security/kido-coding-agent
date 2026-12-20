@@ -17,3 +17,6 @@ htmlcov/
 .kido.toml
 .env
 .env.*
+
+# kido.bench.security run directories (results, patches, logs)
+runs/

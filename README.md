@@ -290,7 +290,7 @@ flowchart LR
 │   │   ├── protocol.py         JSON action protocol
 │   │   └── workflow.py         Task store, command runner, validation coordinator
 │   ├── providers/              Ollama and OpenAI-compatible providers
-│   ├── bench/                  kido bench: runner and scenarios
+│   ├── bench/                  kido bench: runner and scenarios; security/: PatchEval and Vul4J on Modal
 │   ├── server/                 kido serve: HTTP/SSE app and run manager
 │   └── tools/                  Workspace, filesystem, search, repository, project, ecosystems,
 │                               modification, syntax, build logs, lookups, lockfiles, transitive dependencies,
@@ -606,6 +606,69 @@ rate limit, a used-up quota, a network failure) is shown as `ERROR` with its rea
 scored: the pass rate and medians cover attempted runs, the errors are counted beside them, and
 `pass_rate_all` in the JSON report is the strict rate over every run. The JSON report also keeps
 each run's diff, any pipeline escalation, the self-review's issues and the full summary.
+
+### External security benchmarks (PatchEval-Verified, Vul4J)
+
+`python -m kido.bench.security` runs Kido on two public vulnerability-repair benchmarks. Each patch is
+graded by that benchmark's own exploit test, in containers on [Modal](https://modal.com):
+
+| Benchmark | Tasks | What Kido gets | Pass condition |
+| --- | --- | --- | --- |
+| [PatchEval-Verified](https://github.com/bytedance/PatchEval) | 230 CVEs (83 Go, 77 JavaScript, 70 Python) | The CVE description only, as in the official prompt | `fix-run.sh` exits 0: the patch applies and the PoC no longer works |
+| [Vul4J](https://github.com/tuhh-softsec/vul4j) | 79 Java vulnerabilities with PoV tests | CVE, CWE and the failing PoV test names | `vul4j evaluate`: compiles, PoV tests pass, marked SpotBugs warnings gone |
+
+Each task runs in three short-lived containers:
+1. **Prepare.** Copies the vulnerable project out of the benchmark image, with no network access.
+2. **Agent.** Runs Kido. It can reach only `openrouter.ai`.
+3. **Grade.** Runs the benchmark's own check in a fresh container from the untouched image.
+
+Every container has a hard timeout and an idle timeout, and is shut down when its step ends.
+
+**Keeping the reference fix hidden.** Kido never sees it. It works on a copy of the files with a new Git
+repository holding one commit: the vulnerable code. Vul4J checkouts carry the human patch, and full
+clones carry the fixing commit, so the copy leaves out the `VUL4J/` directory and the original history.
+Advisory lookups are off.
+
+**Which patches count.** A patch is submitted only when Kido would have shipped it (status `completed` or
+`escalated`). `--submit-any-diff` changes that.
+
+**Model.** OpenRouter, pinned to one provider (`deepseek/deepseek-v4-flash-0731` on DeepInfra by default), so a
+run does not mix prices or quantizations.
+
+```bash
+pip install -e ".[bench]" && modal setup
+modal secret create kido-openrouter KIDO_API_KEY=sk-or-...
+git clone https://github.com/bytedance/PatchEval   # for patcheval/datasets/patcheval_verified.json
+DATA=PatchEval/patcheval/datasets/patcheval_verified.json
+
+# 1. Check the grader, free of model calls: an empty patch must fail (Vul4J: the reference fix must pass too).
+python -m kido.bench.security patcheval --dataset $DATA --sample 2 --control empty --out runs/grader
+python -m kido.bench.security vul4j --ids VUL4J-10 --control gold --out runs/grader-vul4j
+# 2. Pilot: 8 CVEs stratified by language plus 2 Vul4J tasks, with a spend cap.
+python -m kido.bench.security patcheval --dataset $DATA --sample 8 --seed 1 --max-cost 1 --out runs/pilot --dry-run
+python -m kido.bench.security patcheval --dataset $DATA --sample 8 --seed 1 --max-cost 1 --out runs/pilot
+python -m kido.bench.security vul4j --sample 2 --seed 1 --max-cost 1 --out runs/pilot-vul4j
+# 3. Full runs.
+python -m kido.bench.security patcheval --dataset $DATA --concurrency 30 --max-cost 10 --out runs/patcheval
+python -m kido.bench.security report runs/patcheval
+```
+
+**Run directory contents:**
+- `results.jsonl`: one record per task, with Kido's status, tokens, provider-reported cost, the diff, the
+  grading log and an estimate of Modal cost. An interrupted run resumes from it. `--retry-errors` re-runs
+  tasks that errored.
+- `summary.json`: pass rate, both over scored tasks and over every task.
+- The patches in the official format (`patcheval_patches.jsonl` / `vul4j_candidates.json`), for
+  re-grading with the benchmark's own scripts.
+
+`--max-cost` stops starting new tasks once model spend reaches the cap. `--local-agent` runs Kido on
+this machine and uses Modal only to prepare and grade.
+
+Report these results with three caveats:
+- **Kido can't run commands in headless mode.** It edits without running the PoC.
+- **The exploit test is PatchEval's only check.** It checks that the PoC no longer works, not that the
+  program still behaves correctly.
+- **Vul4J tells Kido which PoV tests fail.**
 
 ---
 

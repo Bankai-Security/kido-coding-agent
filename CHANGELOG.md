@@ -1,6 +1,15 @@
 # Changelog
 
 ## Unreleased
+- External security benchmarks: `python -m kido.bench.security` runs Kido on PatchEval-Verified (230 CVEs in
+  Go, JavaScript and Python) and Vul4J (79 Java vulnerabilities with PoV tests). Each patch is graded by
+  the benchmark's own exploit test in Modal Sandboxes (optional `bench` extra).
+  - Kido works on a copy of the project with one-commit Git history, so the reference fix stays out of reach.
+  - The agent container can reach only `openrouter.ai`. Advisory lookups are off.
+  - Requests are pinned to one OpenRouter provider (default `deepseek/deepseek-v4-flash-0731` on DeepInfra).
+  - Runs have a per-task token cap and a model-spend cap (`--max-cost`), and resume after an interruption.
+  - Grader checks run without a model (`--control empty`, `--control gold`).
+  - Patches are exported in each benchmark's official submission format.
 - Claude provider (`provider = "anthropic"`, optional `anthropic` extra), built on the official SDK and
   defaulting to `claude-opus-5-5`:
   - Prompt caching: a breakpoint on the system prompt (covering the tools) plus automatic caching of the
