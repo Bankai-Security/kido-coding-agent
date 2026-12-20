@@ -11,6 +11,7 @@ dependencies = ["httpx", "rich", "prompt-toolkit>=3.0", "tomli>=1.1; python_vers
 
 [project.optional-dependencies]
 server = ["starlette>=0.40", "uvicorn>=0.27"]
+otel = ["opentelemetry-api>=1.20", "opentelemetry-sdk>=1.20", "opentelemetry-exporter-otlp-proto-http>=1.20"]
 
 [project.scripts]
 kido = "kido.cli:main"

@@ -155,7 +155,12 @@ def normalize_endpoint(endpoint):
 def _usage(usage):
     if not usage:
         return None
-    return {"prompt_tokens":usage.get("prompt_tokens"),"completion_tokens":usage.get("completion_tokens")}
+    result={"prompt_tokens":usage.get("prompt_tokens"),"completion_tokens":usage.get("completion_tokens")}
+    # OpenRouter reports what the request cost, in dollars.
+    if isinstance(usage.get("cost"),(int,float)): result["cost"]=float(usage["cost"])
+    details=usage.get("prompt_tokens_details") or {}
+    if isinstance(details.get("cached_tokens"),int): result["cache_read_tokens"]=details["cached_tokens"]
+    return result
 
 
 def _raise_for_tools(response):
