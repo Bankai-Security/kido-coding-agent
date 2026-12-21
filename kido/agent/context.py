@@ -457,6 +457,14 @@ def build_repo_brief(workspace, index, goal="", evidence="", budget=4000, task_t
     else:
         located = []
     typed = task_type in TYPED_TASKS
+    if task_type == "security_fix":
+        from kido.agent.advisory import index_lookup, render as render_advisory
+        try:
+            reading = render_advisory(f"{goal}\n{str(evidence or '')[:4000]}", index_lookup(index))
+        except Exception:
+            reading = ""
+        if reading:
+            sections.append(reading)
     repair = bool(evidence and re.search(r"CVE-|vulnerab", f"{goal} {evidence}", re.I))
     if typed:
         from kido.agent.playbooks import sinks

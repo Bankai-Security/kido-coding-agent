@@ -11,6 +11,7 @@ because it calls a function the fix adds), so the output of both runs is returne
 reviewer to judge.
 """
 
+import re
 from contextlib import contextmanager
 
 from kido.tools.base import BaseTool
@@ -20,6 +21,19 @@ from kido.tools.guard import is_test_file
 
 OUTPUT_CHARS = 3000
 MAX_LISTED = 20
+# Proof run against modules the agent wrote in place of the project's dependencies: a temporary directory put
+# on an import path, or sys.modules entries replaced by hand.
+_STAND_INS = re.compile(r"\b(PYTHONPATH|NODE_PATH|CLASSPATH|GOPATH|RUBYLIB|PERL5LIB)=\S*?(?<![\w])/(tmp|var/tmp)/"
+                        r"|\bsys\.modules\s*\[[^\]]+\]\s*=(?!=)|\bsys\.modules\.(setdefault|update)\s*\(")
+STAND_IN_NOTE = ("This ran against stand-in modules (a temporary directory on an import path, or sys.modules "
+                 "replaced), so it shows the fix works with those, not with the project's real code and "
+                 "dependencies, and the stand-ins may hide the failure the real ones would show. Use the real "
+                 "ones where you can; if they cannot be used here, say so in your summary.")
+
+
+def stand_ins(*texts):
+    """Whether a proof command or script runs against stand-in modules (see ``STAND_IN_NOTE``)."""
+    return any(_STAND_INS.search(str(text or "")) for text in texts)
 
 
 def net_changes(changes, workspace):
@@ -139,13 +153,17 @@ class VerifyRegressionTestTool(BaseTool):
                        "reproduce the failure.")
         self.last = {"verified": verified, "command": command, "tests": tests,
                      "exit_with_fix": with_fix["exit_code"], "exit_without_fix": without_fix["exit_code"]}
+        note = ("Check that the test fails without the fix for the reason the problem describes, not because of "
+                "something unrelated, such as calling a function only the fix adds.")
+        if stand_ins(command):
+            self.last["stand_ins"] = True
+            note += " " + STAND_IN_NOTE
         return {"status": "verified" if verified else "not_verified", "verdict": verdict,
                 "with_fix": {"exit_code": with_fix["exit_code"],
                              "output": str(with_fix.get("output") or "")[-OUTPUT_CHARS:]},
                 "without_fix": {"exit_code": without_fix["exit_code"],
                                 "output": str(without_fix.get("output") or "")[-OUTPUT_CHARS:]},
-                "note": "Check that the test fails without the fix for the reason the problem describes, not "
-                        "because of something unrelated, such as calling a function only the fix adds."}
+                "note": note}
 
 
 class CompareTestsTool(BaseTool):

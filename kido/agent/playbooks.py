@@ -16,10 +16,13 @@ PLAYBOOKS = [
 - Fix where the path is joined: resolve the final path (realpath, Path.resolve, filepath.Clean + Rel,
   path.resolve) and check it is still inside the base directory, comparing whole path segments.
 - Fails: stripping "../" once (....// survives), checking the input before decoding, a startswith check on
-  strings (/base-other passes /base), and fixing one of several handlers that read files."""),
+  strings (/base-other passes /base), fixing one of several handlers that read files, and checking the top
+  object but not the nested ones written the same way (dependencies, sub-archives, included files)."""),
     ("Command injection", {77, 78, 88}, r"command injection|os command|shell injection|argument injection",
      """- Reproduce with ; | & $( ) ` and a newline in the input, and with an argument starting with - (option
-  injection, e.g. --upload-pack=).
+  injection, e.g. --upload-pack=). Also writes the user controls that land where a tool reads its own
+  configuration or hooks (a repository's .git/config or .git/hooks, under any spelling of the path):
+  those run commands later.
 - Fix by not using a shell: pass an argument list (execFile/spawn without shell, subprocess with a list,
   exec.Command with separate args) and put -- before user arguments where the tool supports it.
 - Fails: escaping or blocklisting characters, quoting by hand, and leaving shell=True with a "sanitized" value."""),
@@ -52,7 +55,10 @@ PLAYBOOKS = [
      """- Reproduce with a quote, a comment (-- or #), a UNION and, for NoSQL, an object such as {"$ne": null}.
 - Fix with parameterized queries or the driver's placeholders; allowlist identifiers (columns, order
   direction) that cannot be parameters; reject non-scalar values where scalars are expected.
-- Fails: escaping quotes by hand, and fixing one query when the same builder is used elsewhere."""),
+- The same holds for any structured string built from input (a DSN or connection string, a URL, a header,
+  an option name): every field interpolated into it can inject its delimiters, not only the one reported.
+- Fails: escaping quotes by hand, fixing one query when the same builder is used elsewhere, and validating
+  one field of a structured string while the others are interpolated the same way."""),
     ("Unsafe deserialization", {502}, r"deserializ|unsafe (yaml|pickle)|gadget chain",
      """- Reproduce with a payload that instantiates a type (pickle __reduce__, YAML !!python/object, Java
   gadget, JSON type hints such as @type or $type).
@@ -65,8 +71,9 @@ PLAYBOOKS = [
   features in Java, noent off in libxml).
 - Fails: filtering the document text, and configuring one of several parser factories."""),
     ("Open redirect", {601}, r"open redirect|unvalidated redirect",
-     """- Reproduce with //evil.example, https:evil.example, /\\evil.example, an encoded scheme and a userinfo trick
-  (https://trusted@evil.example).
+     """- Reproduce with //evil.example, https:evil.example, /\\evil.example, \\\\evil.example, an encoded scheme and a
+  userinfo trick (https://trusted@evil.example), through every handler that redirects (login, logout,
+  trailing-slash and canonicalizing redirects), not only the reported one.
 - Fix by allowing only relative paths that start with a single / not followed by / or \\, or by checking the
   parsed host against an allowlist.
 - Fails: startswith("/") alone, and checking the raw string instead of the parsed URL."""),
@@ -75,7 +82,20 @@ PLAYBOOKS = [
      """- Reproduce by calling the endpoint as another user, without credentials, and with another user's id.
 - Fix in the handler or the shared guard every route goes through, checking ownership of the object, not
   just that a user is logged in.
-- Fails: hiding the link in the UI, checking only on one of several routes to the same action."""),
+- Credentials: check what a token or key was issued for (issuer, audience, application, owner) and that it
+  belongs to the acting account, including when it is added or imported (a key or token already tied to
+  another account must be refused). Treat a verification error as a refusal.
+- Fails: hiding the link in the UI, checking only on one of several routes to the same action, accepting a
+  token because its signature is valid without checking what it was issued for, and failing open."""),
+    ("Denial of service (crash)", {248, 400, 754, 755, 770}, r"denial of service|uncaught exception|"
+     r"process to (error|crash|exit)|unhandled (error|exception|rejection)",
+     """- Reproduce with malformed input through every way the parser or library reports failure: an
+  exception, an error callback or return value, a null or partial result. Check that the process (or
+  server) is still serving after the request.
+- Fix where the result is used: handle the error result and reject the request with a client error;
+  bound sizes and counts where the cost grows with input.
+- Fails: handling one failure shape (a null result) while the same parser reports others another way
+  (an error argument, a thrown exception), and catching the error but carrying on with the bad value."""),
     ("Memory safety", {119, 120, 121, 122, 125, 787, 190, 191, 416, 415, 476}, r"buffer overflow|out[- ]of[- ]bounds|"
      r"use[- ]after[- ]free|double free|integer overflow|null pointer dereference",
      """- Reproduce with lengths at and just past each boundary, zero, negative and maximum values, and the
