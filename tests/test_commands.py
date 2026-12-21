@@ -242,6 +242,46 @@ class TaskEnvironmentTests(unittest.TestCase):
         pool.close()
         self.assertEqual(len(costs), 2)
 
+    def test_commands_that_never_run_are_counted_with_their_errors(self):
+        # A container that cannot start fails every command; the record must say so and why, not just show
+        # zero commands run.
+        from kido.bench.security.environment import EnvironmentPool
+        backend, costs = FakeBackend(), []
+
+        def dead(image, cpu, memory, timeout, network=True, **extra):
+            sandbox = FakeSandbox()
+            sandbox.alive = False
+            return sandbox
+
+        backend._sandbox = dead
+        pool = EnvironmentPool(backend, self.TASK, costs)
+        for _ in range(3):
+            self.assertIn("error", pool.run({"command": "ls", "files": {}}))
+        self.assertEqual(pool.commands, 0)
+        self.assertEqual(pool.failures, 3)
+        self.assertEqual(len(pool.errors), 1)  # the same error once
+        self.assertIn("sandbox terminated", pool.errors[0])
+        pool.close()
+
+    def test_a_failed_dependency_download_is_recorded_once_and_commands_still_run(self):
+        from kido.bench.security.environment import EnvironmentPool
+        source = _tarball({"./pom.xml": "<project/>", "./src/main/java/A.java": "class A {}"})
+        backend = FakeBackend()
+
+        def gone(image, script, **options):
+            raise RuntimeError("Modal Sandbox has already shut down")
+
+        backend.execute = gone
+        pool = EnvironmentPool(backend, {"benchmark": "vul4j", "id": "VUL4J-1"}, [], source=source)
+        # The container still starts, without the cache, and the download is not retried for every command.
+        self.assertEqual(pool.run({"command": "ls", "files": {}})["exit_code"], 0)
+        self.assertEqual(pool.run({"command": "mvn -o test", "files": {}})["exit_code"], 0)
+        self.assertEqual(pool.failures, 0)
+        self.assertEqual(len(pool.errors), 1)
+        self.assertIn("dependency download failed", pool.errors[0])
+        self.assertIn("already shut down", pool.errors[0])
+        pool.close()
+
     def test_vul4j_needs_the_project(self):
         with self.assertRaises(ValueError):
             TaskEnvironment(FakeBackend(), {"benchmark": "vul4j"}, [])

@@ -190,6 +190,30 @@ class BuildCheckTests(RepoCase):
         self.assertEqual(commands["php"], "php -l f.php")
         self.assertEqual(build_commands(self.root, ["README.md"]), [])
 
+    def test_maven_builds_only_the_edited_modules(self):
+        # A multi-module project: compiling every module offline is slow and fails on modules the change never
+        # touched, which made the whole check "unavailable".
+        for module in ("", "core/", "anim/", "dom/"):
+            (self.root / module).mkdir(exist_ok=True)
+            (self.root / module / "pom.xml").write_text("<project/>")
+        for name in ("core/src/A.java", "anim/src/B.java"):
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_text("")
+        commands = dict(build_commands(self.root, ["core/src/A.java", "anim/src/B.java"]))
+        self.assertEqual(commands["maven"], "mvn -o -q -B -pl anim,core -am test-compile")
+        # An edited build file is built too.
+        commands = dict(build_commands(self.root, ["dom/pom.xml"]))
+        self.assertEqual(commands["maven"], "mvn -o -q -B -pl dom -am test-compile")
+        # A change to the top module builds everything.
+        self.assertEqual(dict(build_commands(self.root, ["pom.xml"]))["maven"], "mvn -o -q -B test-compile")
+
+    def test_maven_project_below_the_repository_root(self):
+        (self.root / "java" / "src").mkdir(parents=True)
+        (self.root / "java" / "pom.xml").write_text("<project/>")
+        (self.root / "java" / "src" / "A.java").write_text("")
+        commands = dict(build_commands(self.root, ["java/src/A.java"]))
+        self.assertEqual(commands["maven"], "cd java && mvn -o -q -B test-compile")
+
     def test_errors_the_change_adds_go_back_before_finishing(self):
         def compile_(command, timeout):
             text = (self.root / "app.py").read_text(encoding="utf-8")

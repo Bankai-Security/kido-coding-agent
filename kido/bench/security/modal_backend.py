@@ -89,6 +89,9 @@ class LocalAgent:
         return record
 
 
+KEEP_ALIVE = ("sleep", "infinity")
+
+
 class ModalBackend:
     def __init__(self, app_name=APP_NAME, secret_name=SECRET_NAME, local_agent=False, agent_cpu=1.0,
                  agent_memory=2048, agent_timeout=1800, egress_lock=True):
@@ -138,7 +141,9 @@ class ModalBackend:
     # -- one container, one step ------------------------------------------------------------------------
     def _sandbox(self, image, cpu, memory, timeout, network=True, **extra):
         idle_timeout = extra.pop("idle_timeout", IDLE_TIMEOUT)
-        return self.modal.Sandbox.create(app=self.app, image=image, cpu=cpu, memory=memory, timeout=timeout,
+        # Kido runs everything with exec, so the container itself only has to stay up. Given no command, Modal
+        # runs the image's own, and some exit at once: maven:* runs a bare `mvn`, which fails for want of a goal.
+        return self.modal.Sandbox.create(*KEEP_ALIVE, app=self.app, image=image, cpu=cpu, memory=memory, timeout=timeout,
                                          idle_timeout=idle_timeout, block_network=not network, **extra)
 
     def _outbound_domains(self, domains):
@@ -391,6 +396,8 @@ class ModalBackend:
             record["sandbox_usd"] += sum(environment_costs)
             record["commands_run"] = environment.commands
             record["environment_restarts"] = environment.restarts
+            record["command_failures"] = environment.failures
+            record["command_errors"] = environment.errors
         return record
 
     def _run_agent_in_modal(self, task, tarball, settings, validate, environment, costs):

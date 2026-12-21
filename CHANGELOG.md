@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased
+- Fix: Vul4J commands never ran. Modal starts a sandbox with the image's own command, and `maven:*` runs a
+  bare `mvn`, which exits at once; every command container, dependency download and Java project check
+  found its sandbox gone. Sandboxes now start with `sleep infinity`. A failed dependency download is no
+  longer retried for every command, and records list `command_failures` and `command_errors`.
+- `check_build` for Maven builds only the edited modules (`-pl ... -am`), from the top `pom.xml` even
+  below the repository root, and an edited `pom.xml` is built too.
 - Fix: parallel attempts failed at once in the benchmark worker. The worker's wall-clock deadline used a
   signal, which only the main thread can set; off it, the request's network timeout now ends by the deadline.
   Attempts also shared tree-sitter parsers, which parse one file at a time; each thread now has its own.

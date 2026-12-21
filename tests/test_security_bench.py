@@ -81,6 +81,21 @@ VULNERABLE = "const { exec } = require('child_process');\nfunction trim(input) {
 FIXED = "const { execFile } = require('child_process');\nfunction trim(input) { execFile('ffmpeg', ['-i', input]); }\n"
 
 
+class SandboxTests(unittest.TestCase):
+    def test_containers_wait_for_commands_instead_of_running_the_image_default(self):
+        # Modal starts a sandbox with the image's own command when given none. For maven:* that is a bare `mvn`,
+        # which exits at once ("No goals have been specified"), so every Vul4J command, dependency download and
+        # Java project check found its container already shut down.
+        from unittest import mock
+
+        backend = ModalBackend.__new__(ModalBackend)
+        backend.modal, backend.app = mock.Mock(), "app"
+        backend._sandbox("image", 1, 1024, 600, network=False)
+        args, kwargs = backend.modal.Sandbox.create.call_args
+        self.assertEqual(args, ("sleep", "infinity"))
+        self.assertTrue(kwargs["block_network"])
+
+
 class WorkspaceTests(unittest.TestCase):
     def test_baseline_hides_history_and_diff_has_every_change(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -337,7 +352,9 @@ class CompilerTransportTests(unittest.TestCase):
         thread.join(10)
         self.assertNotIn("error", seen)
         self.assertEqual(seen["result"], "reply")
-        self.assertLessEqual(seen["timeout"], 30)  # a silent connection still ends by the deadline
+        # A silent connection still ends by the deadline, not after the provider's 300s. Windows' coarse
+        # clock can put the time left a hair over 30s, so the bound has room.
+        self.assertLess(seen["timeout"], 31)
         self.assertEqual(provider.timeout, 300)    # and the provider's own timeout is restored
 
     def test_worker_returns_record_after_validation_channel_deadline(self):

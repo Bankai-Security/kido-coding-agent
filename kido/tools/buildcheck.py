@@ -26,6 +26,34 @@ def _files(paths, suffixes):
     return [p for p in paths if p.lower().endswith(suffixes)]
 
 
+def maven_command(root, paths):
+    """Maven test-compile for the modules that hold ``paths``, or None outside a Maven project.
+
+    The module is the nearest directory with a pom.xml; the build runs from the top one (the reactor), which
+    may sit below the repository root. Only the edited modules and what they depend on are built (``-pl ... -am``):
+    compiling every module of a large project offline is slow, and a module the change never touched failing
+    must not hide what the change did."""
+    root = Path(root)
+    reactors = {}
+    for path in paths:
+        directory, poms = PurePosixPath(path).parent, []
+        while True:
+            if (root / directory / "pom.xml").is_file():
+                poms.append(directory)
+            if directory == PurePosixPath(".") or directory == directory.parent:
+                break
+            directory = directory.parent
+        if poms:
+            reactor, module = poms[-1], poms[0]
+            reactors.setdefault(reactor, set()).add(module.relative_to(reactor).as_posix())
+    commands = []
+    for reactor, modules in sorted(reactors.items()):
+        command = ("mvn -o -q -B test-compile" if "." in modules else
+                   f"mvn -o -q -B -pl {','.join(sorted(modules))} -am test-compile")
+        commands.append(command if reactor == PurePosixPath(".") else f"cd {shlex.quote(reactor.as_posix())} && {command}")
+    return " && ".join(f"( {c} )" for c in commands) if len(commands) > 1 else (commands[0] if commands else None)
+
+
 def build_commands(root, paths):
     """``[(label, command)]`` that compile or type-check the project for the edited ``paths``."""
     root = Path(root)
@@ -47,10 +75,12 @@ def build_commands(root, paths):
         commands.append(("go", f"go build ./... && go test -count=1 -run '^$' {quote(packages)}"))
     if _files(paths, (".rs",)) and (root / "Cargo.toml").is_file():
         commands.append(("cargo", "cargo check --offline --all-targets -q"))
-    if _files(paths, (".java", ".kt", ".scala")):
-        if (root / "pom.xml").is_file():
-            commands.append(("maven", "mvn -o -q -B test-compile"))
-        elif (root / "build.gradle").is_file() or (root / "build.gradle.kts").is_file():
+    maven = maven_command(root, _files(paths, (".java", ".kt", ".scala", ".groovy")) +
+                          [p for p in paths if PurePosixPath(p).name == "pom.xml"])
+    if maven:
+        commands.append(("maven", maven))
+    elif _files(paths, (".java", ".kt", ".scala")):
+        if (root / "build.gradle").is_file() or (root / "build.gradle.kts").is_file():
             gradle = "./gradlew" if (root / "gradlew").is_file() else "gradle"
             commands.append(("gradle", f"{gradle} --offline -q testClasses"))
     if _files(paths, (".cs",)) and any(any(root.glob(pattern)) for pattern in ("*.sln", "*.csproj", "*/*.csproj",
