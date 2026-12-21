@@ -85,17 +85,32 @@ class TaskEnvironment:
         self.synced = {}
         self.restarts = 0
         self.commands = 0
+        self.failures = 0  # commands that returned an error instead of running
+        self.errors = []   # distinct reasons, for the record: a container that never starts must not go unseen
 
     def _resolve_dependencies(self):
         """Vul4J: the dependency cache as a tar (empty when nothing resolved), from one networked build."""
         from kido.bench.security.runner import sandbox_cost
 
         names = {name.removeprefix("./") for name in _names(self.source)}
-        step = self.backend.execute(self.java["image"], vul4j.dependencies_script(self.java, names),
-                                    files={"/tmp/project.tgz": self.source}, binary=True, cpu=2, memory=4096,
-                                    timeout=2400, domains=vul4j.REPOSITORY_DOMAINS)
+        try:
+            step = self.backend.execute(self.java["image"], vul4j.dependencies_script(self.java, names),
+                                        files={"/tmp/project.tgz": self.source}, binary=True, cpu=2, memory=4096,
+                                        timeout=2400, domains=vul4j.REPOSITORY_DOMAINS)
+        except Exception as error:
+            # Commands still run without the cache (offline builds then fail on what is missing); the download
+            # is not tried again for every command.
+            self._note_error(f"dependency download failed: {type(error).__name__}: {error}")
+            return b""
         self.costs.append(sandbox_cost(step["seconds"], 2, 4096))
+        if step["code"] != 0 or not step["stdout"]:
+            self._note_error(f"dependency download failed (exit {step['code']}): {(step.get('stderr') or '')[-300:]}")
         return step["stdout"] if step["code"] == 0 and step["stdout"] else b""
+
+    def _note_error(self, message):
+        message = str(message)[:500]
+        if message not in self.errors and len(self.errors) < 5:
+            self.errors.append(message)
 
     def _start(self):
         image = self.java["image"] if self.java else self.task["image"]
@@ -162,6 +177,8 @@ class TaskEnvironment:
                 if attempt == 0 and self._dead():
                     self._stop()
                     continue
+                self.failures += 1
+                self._note_error(f"{type(error).__name__}: {error}")
                 return {"error": f"{type(error).__name__}: {error}"[:2000]}
         self.commands += 1
         elapsed = time.monotonic() - started
@@ -228,6 +245,17 @@ class EnvironmentPool:
     @property
     def restarts(self):
         return sum(e.restarts for e in self.environments.values())
+
+    @property
+    def failures(self):
+        return sum(e.failures for e in self.environments.values())
+
+    @property
+    def errors(self):
+        seen = []
+        for environment in self.environments.values():
+            seen += [error for error in environment.errors if error not in seen]
+        return seen[:5]
 
     def close(self):
         for environment in list(self.environments.values()):
