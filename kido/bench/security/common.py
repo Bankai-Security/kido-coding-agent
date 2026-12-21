@@ -11,6 +11,7 @@ import os
 import shutil
 import signal
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -156,6 +157,16 @@ class OpenRouterProvider(OpenAICompatibleProvider):
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise StreamCancelled("Agent wall-clock budget reached")
+        if threading.current_thread() is not threading.main_thread() or not hasattr(signal, "SIGALRM"):
+            # Parallel attempts call from their own threads, and only the main thread can take a signal.
+            # Here the network timeout ends a silent connection by the deadline instead; the agent's
+            # cancellation still stops a stream that keeps talking. This provider is the attempt's own copy.
+            timeout = self.timeout
+            self.timeout = max(1, min(timeout or remaining, remaining))
+            try:
+                return super()._replaying(request)
+            finally:
+                self.timeout = timeout
 
         def expired(signum, frame):
             raise StreamCancelled("Agent wall-clock budget reached")
