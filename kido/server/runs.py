@@ -35,6 +35,44 @@ CHECKPOINT_VERSION = 1
 RESUME_EVENT_GAP = 1_000_000
 RUN_ID = re.compile(r"[0-9a-f]{32}")
 MODES = {"remediation", "interactive", "pipeline"}
+TASK_TYPES = {"remediation", "security_fix", "bug_fix", "feature"}
+MAX_ATTEMPTS = 3
+MAX_LESSONS = 6
+MAX_LESSON_CHARS = 4000
+MAX_MODEL_NAME = 200
+
+
+def run_options(body, environ=None):
+    """The ``run_task`` options a caller may set on a run, validated.
+
+    ``task_type`` (``security_fix`` for a vulnerability in the project's own code), ``lessons`` (earlier runs'
+    ``result.lesson`` values for the same repository, kept by the caller), ``attempts`` (up to MAX_ATTEMPTS
+    independent fixes, the best kept), ``stop_when_proven``, and ``strong_model`` / ``planner_model``, which
+    default to the operator's ``KIDO_STRONG_MODEL`` / ``KIDO_PLANNER_MODEL``. Models are names on the service's
+    own configured backend, like ``model``.
+    """
+    environ = os.environ if environ is None else environ
+    task_type = body.get("task_type")
+    if task_type is not None and task_type not in TASK_TYPES:
+        raise RunError(400, f"task_type must be one of {sorted(TASK_TYPES)}")
+    lessons = body.get("lessons")
+    if lessons is not None:
+        if not isinstance(lessons, list):
+            raise RunError(400, "lessons must be a list")
+        # Kido treats lessons as untrusted notes; oversized or malformed ones are dropped, not refused.
+        lessons = [item for item in lessons if isinstance(item, (dict, str))
+                   and len(json.dumps(item, default=str)) <= MAX_LESSON_CHARS][:MAX_LESSONS] or None
+    attempts = body.get("attempts", 1)
+    if isinstance(attempts, bool) or not isinstance(attempts, int) or not 1 <= attempts <= MAX_ATTEMPTS:
+        raise RunError(400, f"attempts must be an integer from 1 to {MAX_ATTEMPTS}")
+    models = {}
+    for key, variable in (("strong_model", "KIDO_STRONG_MODEL"), ("planner_model", "KIDO_PLANNER_MODEL")):
+        value = body.get(key)
+        if value is not None and not (isinstance(value, str) and 0 < len(value) <= MAX_MODEL_NAME):
+            raise RunError(400, f"{key} must be a model name")
+        models[key] = value or (environ.get(variable) or "").strip() or None
+    return {"task_type": task_type, "lessons": lessons, "attempts": attempts,
+            "stop_when_proven": body.get("stop_when_proven") is True, **models}
 
 
 class RunError(Exception):
@@ -135,6 +173,7 @@ class Run:
         self.reviewer_model = None
         self.self_review = True
         self.note = None
+        self.options = {}
 
     @property
     def next_event_id(self):
@@ -296,6 +335,7 @@ class RunManager:
         budget = body.get("budget") or {}
         if not isinstance(budget, dict):
             raise RunError(400, "budget must be an object")
+        options = run_options(body) if mode != "interactive" else {}
         with self.lock:
             if self.active_count() >= self.max_active:
                 raise RunError(429, "Too many active runs")
@@ -304,11 +344,14 @@ class RunManager:
         repo = dict(repo)
         run.reviewer_model = body.get("reviewer_model")
         run.self_review = body.get("self_review", True) is not False
-        if mode != "interactive":
+        run.options = options
+        # Several attempts cannot be checkpointed (each starts from the original files), so such a run is not
+        # resumed after a restart: the caller sees it gone and starts it again.
+        if mode != "interactive" and options.get("attempts", 1) == 1:
             # Everything needed to start the run again, except the token, which never touches the disk.
             run.spec = {"id": run.id, "mode": mode, "policy": policy.to_dict(), "model": run.model, "budget": budget,
                         "self_review": run.self_review, "reviewer_model": run.reviewer_model, "goal": goal, "evidence": body.get("evidence"),
-                        "history": body.get("history"),
+                        "history": body.get("history"), "options": options,
                         "repo": {key: repo.get(key) for key in ("clone_url", "ref", "sha")}}
             self._save_checkpoint(run)
         run.thread = threading.Thread(target=self._run, args=(run, repo, goal, body.get("evidence"),
@@ -344,11 +387,17 @@ class RunManager:
             # Opt-in by the operator (KIDO_SANDBOX_IMAGE): run_command in a throwaway container per run.
             from kido.tools.executors import executor_from_env
             executor = executor_from_env(workspace)
+            options = run.options or {}
+            strong = self.provider_factory(options["strong_model"]) if options.get("strong_model") else None
+            planner = self.provider_factory(options["planner_model"]) if options.get("planner_model") else None
+            attempts = options.get("attempts", 1)
             result = run_task(workspace, goal, evidence=evidence, policy=run.policy, provider=provider,
                               budget=run.budget, model=run.model, on_event=run.emit, cancel_event=run.cancel_event,
                               history=history, self_review=run.self_review, reviewer_provider=reviewer,
                               checkpoint=(lambda snapshot: self._save_checkpoint(run, snapshot)) if run.spec else None,
-                              resume=run.resume_data, command_executor=executor)
+                              resume=run.resume_data, command_executor=executor, task_type=options.get("task_type"),
+                              lessons=options.get("lessons"), strong_provider=strong, planner_provider=planner,
+                              attempts=attempts, stop_when_proven=options.get("stop_when_proven", False))
             self._finish(run, result)
         except RunError as error:
             if run.resume_data is not None and getattr(run, "automatic", False) and not run.cancel_event.is_set():
@@ -413,6 +462,7 @@ class RunManager:
             run.spec, run.resume_data, run.head_sha = spec, data.get("agent"), data.get("head_sha")
             run.reviewer_model = spec.get("reviewer_model")
             run.self_review = spec.get("self_review", True)
+            run.options = spec.get("options") or {}
             run.created = data.get("created", run.created)
             run.event_offset = int(data.get("next_event_id") or 0) + RESUME_EVENT_GAP
             if data.get("workdir") and os.path.isdir(data["workdir"]):

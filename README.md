@@ -521,6 +521,8 @@ endpoint, model or API key.
 | `KIDO_PRICE_INPUT` / `KIDO_PRICE_OUTPUT` / `KIDO_PRICE_CACHE_READ` / `KIDO_PRICE_CACHE_WRITE` | Override the prices above |
 | `KIDO_SANDBOX_IMAGE` | Give headless runs `run_command` in a throwaway container of this image, or `devcontainer` to use the workspace's `.devcontainer` image. Unset: no commands |
 | `KIDO_SANDBOX_ENGINE` / `KIDO_SANDBOX_NETWORK` / `KIDO_SANDBOX_CPUS` / `KIDO_SANDBOX_MEMORY` | `docker` or `podman` (default: whichever is on `PATH`); `1` to allow network; container limits |
+| `KIDO_STRONG_MODEL` | Default `strong_model` for service runs: a stronger model that takes over for a few steps when a run is stuck |
+| `KIDO_PLANNER_MODEL` | Default `planner_model` for service runs: plans the first steps without editing |
 | `KIDO_AUTO_RESUME` | Set to `0` so that `kido serve` does not resume interrupted runs at startup (they wait for `/resume`) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | Export OpenTelemetry traces from `kido serve` over OTLP/HTTP (needs the `otel` extra; other `OTEL_*` variables apply) |
 
@@ -593,7 +595,7 @@ Every endpoint except health requires `Authorization: Bearer <token>`.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/v1/health` | Liveness |
-| `POST` | `/v1/runs` | Start a run: `{mode, repo: {clone_url, ref, sha, token}, goal, evidence, policy, budget, model, self_review}` |
+| `POST` | `/v1/runs` | Start a run: `{mode, repo: {clone_url, ref, sha, token}, goal, evidence, policy, budget, model, self_review, reviewer_model, task_type, lessons, attempts, stop_when_proven, strong_model, planner_model}` (see below) |
 | `GET` | `/v1/runs/{id}` | Status and pending approvals |
 | `GET` | `/v1/runs/{id}/events` | Server-sent events. Resume with `after` or `Last-Event-ID` |
 | `GET` | `/v1/runs/{id}/result` | Result and net changed files |
@@ -601,6 +603,18 @@ Every endpoint except health requires `Authorization: Bearer <token>`.
 | `POST` | `/v1/runs/{id}/approvals` | `{change_id, decision: approve \| reject \| session}` |
 | `POST` | `/v1/runs/{id}/cancel` | Stop a run or close a session |
 | `POST` | `/v1/runs/{id}/resume` | Continue an `interrupted` run: `{repo: {token}}` for a private repository |
+
+**Run options.** These reach `run_task` (the [Headless API](#headless-api) and `run_task`'s docstring say what each does):
+
+- `task_type`: `remediation` (default), `security_fix` (a vulnerability in the project's own code), `bug_fix`
+  or `feature`.
+- `lessons`: earlier runs' `result.lesson` values for the same repository, most relevant first (at most 6; each
+  at most 4,000 characters of JSON, longer ones are dropped). Kido stores none itself: keep each finished run's
+  `result.lesson` per repository and send it back. Never mix repositories or customers.
+- `attempts` (1 to 3) and `stop_when_proven`. A run with several attempts is not checkpointed, so it is not
+  resumed after a restart.
+- `strong_model` and `planner_model`: model names on the service's configured backend. They default to the
+  operator's `KIDO_STRONG_MODEL` and `KIDO_PLANNER_MODEL`.
 
 Finished results are saved under `KIDO_STATE_DIR` for 24 hours, so a caller can still collect
 them after the service restarts.
