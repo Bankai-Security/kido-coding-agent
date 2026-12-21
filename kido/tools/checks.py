@@ -20,7 +20,8 @@ import re
 
 from kido.tools.base import BaseTool
 from kido.tools.guard import is_test_file
-from kido.tools.regression import OUTPUT_CHARS, _timeout, net_changes, original_files, run_once
+from kido.tools.regression import (OUTPUT_CHARS, STAND_IN_NOTE, _timeout, net_changes, original_files, run_once,
+                                   stand_ins)
 
 CHECK_DIR = "/tmp/kido-checks"
 MAX_CHECKS = 4
@@ -95,6 +96,10 @@ class AddCheckTool(BaseTool):
                             "not the wording of an error.")
         entry = {"kind": kind, "command": command, "verified": verified, "exit_with_fix": with_fix["exit_code"],
                  "exit_without_fix": without_fix["exit_code"]}
+        notes = [] if verified else ["Not saved. Fix the check or the code and call add_check again."]
+        if stand_ins(script, run):
+            entry["stand_ins"] = True
+            notes.append(STAND_IN_NOTE)
         if verified:
             # Keep the newest MAX_CHECKS; a saved check is what other attempts are judged by.
             self.checks = [c for c in self.checks if c["verified"]][-(MAX_CHECKS - 1):]
@@ -104,4 +109,4 @@ class AddCheckTool(BaseTool):
                              "output": str(with_fix.get("output") or "")[-OUTPUT_CHARS:]},
                 "without_fix": {"exit_code": without_fix["exit_code"],
                                 "output": str(without_fix.get("output") or "")[-OUTPUT_CHARS:]},
-                **({} if verified else {"note": "Not saved. Fix the check or the code and call add_check again."})}
+                **({"note": " ".join(notes)} if notes else {})}

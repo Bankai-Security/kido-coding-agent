@@ -24,7 +24,7 @@ from kido import telemetry
 from kido.agent.engine import KidoAgent
 from kido.agent.context import TYPED_TASKS, history_budget
 from kido.agent.review import SelfReviewer
-from kido.tools.guard import check_test_weakening
+from kido.tools.guard import check_test_weakening, is_test_file
 from kido.tools.syntax import check_syntax, format_errors
 from kido.tools.policy import EditPolicy
 
@@ -166,9 +166,15 @@ CHECK_REQUEST = (
     "passes with your fix. Other attempts at this task are judged by it, and theirs judge yours.")
 BYPASS_REQUEST = (
     "save a bypass check with add_check(kind='bypass'): a script that tries variants of the attack your fix must "
-    "also stop (other encodings, paths, payloads and entry points; the repair playbook lists common ones). It must "
+    "also stop (other encodings, paths, payloads and entry points: each entry point and case the task text names, "
+    "and the ones the repair playbook lists). It must "
     "fail on the original code and pass with your fix, so check what the attack achieves, not an error message. "
     "Fixes that another attempt's bypass check gets through rank last.")
+COVERAGE_REQUEST = (
+    "Before finishing: the task text names {names}, but none of your saved checks or tests calls {them}. An attack "
+    "can come through each code path the text names, so make sure your fix holds there too: read how {each} reaches "
+    "the vulnerable operation, extend the fix if it does not go through it, and make a check or test drive {them}. "
+    "If {each} cannot be exercised here, finish again and say why in your summary.")
 BUILD_BROKEN = ("Your change breaks the build (check_build). Fix these errors before finishing; they are new with "
                 "your change:\n")
 # Times the finish gate sends a broken build back before it lets the run finish anyway.
@@ -225,6 +231,24 @@ FINISH_NUDGE = (
 
 def pipeline_proposals(agent):
     return agent.registry.pipeline_proposals.proposals if agent.registry.pipeline_proposals else []
+
+
+def uncovered_names(agent, goal, evidence, changes, checks_tool=None, regression=None):
+    """Code the task text names that none of the run's own tests or saved checks calls (``kido.agent.advisory``).
+
+    Empty until there is a test or a check to look in: before that, the finish gate asks for those first."""
+    from kido.agent.advisory import index_lookup, uncovered
+    sources = [c.get("after") for c in changes if is_test_file(c.get("path") or "") and c.get("after")]
+    if checks_tool is not None:
+        sources += [c["command"] for c in checks_tool.verified()]
+    if regression is not None and (regression.last or {}).get("command"):
+        sources.append(regression.last["command"])
+    if not sources:
+        return []
+    try:
+        return uncovered(f"{goal}\n{str(evidence or '')[:4000]}", index_lookup(agent.registry.index), sources)
+    except Exception:
+        return []
 
 
 def finish_gate(agent, inner=None, max_nudges=1):
@@ -773,6 +797,7 @@ def _run_task(workspace, goal, evidence, policy, provider, budget, model, on_eve
         candidate = (resume or {}).get("checked_candidate")
         correction_requested = (resume or {}).get("correction_requested", False)
         test_requested = (resume or {}).get("test_requested", False)
+        coverage_requested = (resume or {}).get("coverage_requested", False)
         variant_leads = (resume or {}).get("variant_leads")
         regression = agent.registry.tools.get("verify_regression_test")
         comparison = agent.registry.tools.get("compare_tests")
@@ -786,7 +811,8 @@ def _run_task(workspace, goal, evidence, policy, provider, budget, model, on_eve
             def save(snapshot):
                 checkpoint({**snapshot, "files": file_state(agent), "proposals": pipeline_proposals(agent),
                             "checked_candidate": candidate, "correction_requested": correction_requested,
-                            "test_requested": test_requested, "variant_leads": variant_leads,
+                            "test_requested": test_requested, "coverage_requested": coverage_requested,
+                            "variant_leads": variant_leads,
                             "build_feedback": build_feedback})
         if self_review and reviewer_model and reviewer_provider is None:
             from kido.configuration import build_provider, load_config
@@ -797,6 +823,7 @@ def _run_task(workspace, goal, evidence, policy, provider, budget, model, on_eve
 
         def check_candidate(answer):
             nonlocal candidate, validation, correction_requested, test_requested, variant_leads, build_feedback, built_for
+            nonlocal coverage_requested
             changes = collect_changes(agent)
             hard_errors = check_test_weakening(changes) or [
                 c for c in syntax_checks(changes) if c["hard"] and not c["ok"]]
@@ -839,6 +866,14 @@ def _run_task(workspace, goal, evidence, policy, provider, budget, model, on_eve
                 if missing:
                     test_requested = True
                     return "Before finishing:\n" + "\n".join("- " + item for item in missing) + "\n" + PROOF_ESCAPE
+            if (task_type == "security_fix" and changes and not hard_errors and not coverage_requested
+                    and steps_left > 4):
+                gaps = uncovered_names(agent, goal, evidence, changes, checks_tool, regression)
+                if gaps:
+                    coverage_requested = True
+                    one = len(gaps) == 1
+                    return COVERAGE_REQUEST.format(names=", ".join(gaps), them="it" if one else "them",
+                                                   each="it" if one else "each")
             validation = None
             if changes and not hard_errors:
                 if validate:
