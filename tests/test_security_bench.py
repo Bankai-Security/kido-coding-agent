@@ -313,6 +313,33 @@ class CompilerTransportTests(unittest.TestCase):
             provider._replaying(request)
         request.assert_not_called()
 
+    def test_deadline_works_from_an_attempt_thread(self):
+        # Parallel attempts call the provider from worker threads, where signal.signal raises ValueError.
+        import threading
+        import time
+        from kido.bench.security.common import OpenRouterProvider
+
+        provider = OpenRouterProvider("fixture", "unused", timeout=300, deadline=time.monotonic() + 30)
+        seen = {}
+
+        def request():
+            seen["timeout"] = provider.timeout
+            return "reply"
+
+        def attempt():
+            try:
+                seen["result"] = provider._replaying(request)
+            except Exception as error:  # noqa: BLE001 - the test reports whatever the thread raised
+                seen["error"] = error
+
+        thread = threading.Thread(target=attempt)
+        thread.start()
+        thread.join(10)
+        self.assertNotIn("error", seen)
+        self.assertEqual(seen["result"], "reply")
+        self.assertLessEqual(seen["timeout"], 30)  # a silent connection still ends by the deadline
+        self.assertEqual(provider.timeout, 300)    # and the provider's own timeout is restored
+
     def test_worker_returns_record_after_validation_channel_deadline(self):
         import contextlib
         import io

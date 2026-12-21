@@ -69,6 +69,32 @@ class AnalyzeTests(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_GRAMMARS, "the treesitter extra is not installed")
+class ThreadTests(unittest.TestCase):
+    @unittest.skipUnless(HAS_GRAMMARS, "tree-sitter grammars not installed")
+    def test_each_thread_parses_with_its_own_parser(self):
+        # A tree-sitter Parser raises "the parser is already in use" when two threads parse with it at once,
+        # as parallel attempts do. Each thread needs its own.
+        import threading
+
+        mine = treesitter.parser_for("a.java")
+        self.assertIs(treesitter.parser_for("b.java"), mine)
+        theirs = {}
+        thread = threading.Thread(target=lambda: theirs.setdefault("parser", treesitter.parser_for("a.java")))
+        thread.start()
+        thread.join(10)
+        self.assertIsNotNone(theirs["parser"])
+        self.assertIsNot(theirs["parser"], mine)
+
+    @unittest.skipUnless(HAS_GRAMMARS, "tree-sitter grammars not installed")
+    def test_parsing_at_once_from_many_threads(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        source = LOOKUP * 400
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda _: treesitter.analyze("UserLookup.java", source), range(32)))
+        self.assertTrue(all(results))
+
+
 class IndexToolTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

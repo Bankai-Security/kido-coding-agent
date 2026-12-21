@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- Fix: parallel attempts failed at once in the benchmark worker. The worker's wall-clock deadline used a
+  signal, which only the main thread can set; off it, the request's network timeout now ends by the deadline.
+  Attempts also shared tree-sitter parsers, which parse one file at a time; each thread now has its own.
 - Parallel attempts: `run_task(parallel_attempts=True, executor_factory=...)` runs attempts at once, each in a copy
   of the workspace with its own command environment; on by default in the benchmarks (`--no-parallel-attempts`).
   The benchmark worker's channel now matches replies to requests by id, and each attempt gets its own container.

@@ -11,6 +11,7 @@ line-based recognizer in ``kido.tools.repository``.
 """
 
 import importlib
+import threading
 from functools import lru_cache
 
 # Suffix -> (grammar module, function returning the language).
@@ -57,14 +58,30 @@ MAX_SOURCE = 8000
 MAX_REFERENCES = 20000
 
 
+# A Parser parses one thing at a time ("the parser is already in use" otherwise), and parallel attempts parse
+# from several threads, so each thread keeps its own. Languages are immutable and shared.
+_THREAD = threading.local()
+
+
 @lru_cache(maxsize=None)
-def _parser(module, function):
+def _language(module, function):
     try:
-        from tree_sitter import Language, Parser
+        from tree_sitter import Language
         grammar = importlib.import_module(module)
     except ImportError:
         return None
-    return Parser(Language(getattr(grammar, function)()))
+    return Language(getattr(grammar, function)())
+
+
+def _parser(module, function):
+    language = _language(module, function)
+    if language is None:
+        return None
+    parsers = _THREAD.__dict__.setdefault("parsers", {})
+    if (module, function) not in parsers:
+        from tree_sitter import Parser
+        parsers[(module, function)] = Parser(language)
+    return parsers[(module, function)]
 
 
 def parser_for(path):
