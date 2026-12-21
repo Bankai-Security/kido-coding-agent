@@ -299,7 +299,7 @@ def run_task(workspace, goal, *, evidence=None, policy=None, provider=None, budg
              tool_calling=None, checkpoint=None, resume=None, validate=None, reviewer_model=None, reviewer_provider=None,
              command_executor=None, attempts=1, strong_model=None, strong_provider=None, task_type=None,
              attempt_providers=None, planner_model=None, planner_provider=None, narrow=None, judge=True,
-             shrink=None, parallel_attempts=False, executor_factory=None, lessons=None):
+             shrink=None, parallel_attempts=False, executor_factory=None, lessons=None, stop_when_proven=False):
     """Run Kido autonomously on ``workspace`` until it finishes or runs out of budget.
 
     ``policy`` is an EditPolicy, a mode name or a dict (see ``EditPolicy.from_dict``).
@@ -348,6 +348,11 @@ def run_task(workspace, goal, *, evidence=None, policy=None, provider=None, budg
     ``lessons`` are earlier runs' ``result.lesson`` values (or short strings) for this same repository, most
     relevant first; the caller keeps them, Kido stores nothing between runs (see ``kido.agent.lessons``). They
     reach the model as untrusted notes to confirm. Every run returns ``result.lesson`` for the caller to keep.
+    ``stop_when_proven`` (off by default; with several attempts and a command executor) makes no further attempt
+    once one is fully proven by its own checks (``proven``): its regression test is verified, its reproduction
+    check (and, for ``security_fix``, its bypass check) is saved, the build check and test comparison found
+    nothing new, and every other check passed. It saves the later attempts' cost, but nothing then cross-checks
+    that fix. Attempts then run one after another, since parallel ones cannot stop early.
     """
     with telemetry.span("kido.run", policy=getattr(resolve_policy(policy), "mode", None), model=model,
                         resumed=bool(resume)) as active:
@@ -359,6 +364,8 @@ def run_task(workspace, goal, *, evidence=None, policy=None, provider=None, budg
             planner_provider = build_provider(load_config(workspace, trust_workspace=False), planner_model)
         extra = {"task_type": task_type, "planner_provider": planner_provider, "narrow": narrow, "shrink": shrink,
                  "lessons": lessons}
+        if stop_when_proven:
+            parallel_attempts = False  # parallel attempts all run to the end
         arguments = (workspace, goal, evidence, policy, provider, budget, model, on_event, cancel_event,
                      history, self_review, lookup_client, tool_calling, checkpoint, resume, validate, reviewer_model,
                      reviewer_provider, command_executor, strong_provider)
@@ -370,7 +377,7 @@ def run_task(workspace, goal, *, evidence=None, policy=None, provider=None, budg
                                  "environment per attempt")
             result = _run_attempts(int(attempts), arguments, self_review=self_review, validate=validate,
                                    attempt_providers=attempt_providers, judge=judge, parallel=parallel_attempts,
-                                   executor_factory=executor_factory, **extra)
+                                   executor_factory=executor_factory, stop_when_proven=stop_when_proven, **extra)
         else:
             result = _run_task(*arguments[:-1], strong_provider=arguments[-1], **extra)
         telemetry.annotate(active, status=result.status, steps=result.steps,
@@ -538,6 +545,18 @@ def _passes_everything(result, self_review, validate, commands):
             and (not self_review or (result.review or {}).get("verdict") == "approve"))
 
 
+def proven(result, task_type=None):
+    """Whether an attempt's own checks fully prove it (see ``stop_when_proven``): it completed with a change, its
+    regression test is verified, its reproduction check (and for ``security_fix`` its bypass check) is saved,
+    and the build check and test comparison report nothing it broke."""
+    kinds = {c.get("kind") for c in result.reproduction_checks or []}
+    needed = {"reproduction", "bypass"} if task_type == "security_fix" else {"reproduction"}
+    return (result.status == "completed" and bool(result.changed_files)
+            and bool((result.regression_test or {}).get("verified")) and needed <= kinds
+            and (result.build_check or {}).get("status") != "broken"
+            and (result.test_comparison or {}).get("status") != "new_failures")
+
+
 def _attempt_summary(number, result):
     return {"attempt": number, "status": result.status, "changed_paths": [c["path"] for c in result.changed_files],
             "checks": [c.get("kind") for c in result.reproduction_checks or []],
@@ -612,7 +631,7 @@ def _attempt_run(workspace, number, goal, provider, executor, strong, planner, r
 
 
 def _attempts_in_sequence(count, workspace, providers, executor, strong, planner, reviewer_provider, *, self_review,
-                          validate_given, goal, **common):
+                          validate_given, goal, stop_when_proven=False, **common):
     """Attempts one after another in ``workspace``. Each later one is told why the earlier ones were discarded,
     and the loop stops once an attempt passes every check (with commands, after at least two)."""
     results, states, summaries = [], [], []
@@ -638,7 +657,8 @@ def _attempts_in_sequence(count, workspace, providers, executor, strong, planner
             summaries.append(summary)
             # With commands, a second attempt is always made: its regression test is the independent check
             # of the first (see pooled_tests).
-            if _passes_everything(result, self_review, validate_given, commands) and (not commands or number >= 2):
+            if _passes_everything(result, self_review, validate_given, commands) and (
+                    not commands or number >= 2 or (stop_when_proven and proven(result, common.get("task_type")))):
                 break
             cancel_event = common.get("cancel_event")
             if cancel_event is not None and cancel_event.is_set():
@@ -703,7 +723,7 @@ def _attempts_in_parallel(count, workspace, providers, executor_factory, strong,
 
 def _run_attempts(count, arguments, *, self_review, validate, attempt_providers=None, task_type=None,
                   planner_provider=None, narrow=None, judge=True, shrink=None, parallel=False, executor_factory=None,
-                  lessons=None):
+                  lessons=None, stop_when_proven=False):
     """Several independent runs from the same original files; the best by ``attempt_score`` is left on disk."""
     (workspace, goal, evidence, policy, provider, budget, model, on_event, cancel_event, history, review,
      lookup_client, tool_calling, checkpoint, resume, validate_, reviewer_model, reviewer_provider, executor,
@@ -721,7 +741,7 @@ def _run_attempts(count, arguments, *, self_review, validate, attempt_providers=
     else:
         results, states, summaries = _attempts_in_sequence(
             count, Path(workspace), providers, executor, strong, planner_provider, reviewer_provider,
-            self_review=self_review, validate_given=validate, **common)
+            self_review=self_review, validate_given=validate, stop_when_proven=stop_when_proven, **common)
     pooled = [(0, 0, 0)] * len(results)
     if commands and len([r for r in results if r.changed_files]) > 1:
         pooled = pooled_tests(workspace, results, states, executor)

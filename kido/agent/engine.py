@@ -17,7 +17,7 @@ from kido.providers.base import StreamCancelled, ToolsUnsupported
 from kido.tools.buildlog import digest_evidence
 from kido import telemetry
 from kido.cost import prices_from, run_cost
-from kido.agent.context import (TYPED_TASKS, NOTES_TOOL, build_repo_brief, compact_history, estimate_tokens, format_observation,
+from kido.agent.context import (TYPED_TASKS, NOTES_TOOL, build_repo_brief, compact_history, trim_reasoning, estimate_tokens, format_observation,
                                 messages_chars, render_tool_catalog, summarize_call)
 
 WRITE_TOOLS = {"create_file", "edit_file", "apply_patch", "delete_file", "revert_changes", "replace_symbol"}
@@ -395,6 +395,10 @@ class KidoAgent:
                                       store=elided if recall is not None else None)
             if recall is not None:
                 recall.keep(elided)
+            if getattr(self.provider, "trim_reasoning", False):
+                trimmed = trim_reasoning(messages)
+                if trimmed:
+                    self.usage["reasoning_trimmed_chars"] = self.usage.get("reasoning_trimmed_chars", 0) + trimmed
             if dropped:
                 state["notes_requested"] = False  # the next round of compaction asks again
                 state["executed"].difference_update(dropped)

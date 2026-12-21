@@ -35,6 +35,10 @@ class OpenAICompatibleProvider(ModelProvider):
         # OpenRouter needs it for the model to keep its train of thought across tool calls.
         self.last_replay=None
         self.replay_reasoning=True
+        # Earlier turns' reasoning may be left out (kido.agent.context.trim_reasoning); a server that refuses
+        # that gets all of it again, from then on.
+        self.trim_reasoning=True
+        self._sent_trimmed=False
         # OpenRouter shows this name in its dashboard and activity log.
         self.extra_headers={"X-Title":"Kido"} if "openrouter.ai" in self.endpoint else {}
         # Rate limits, overload and dropped connections are retried (see kido.providers.retry).
@@ -49,7 +53,13 @@ class OpenAICompatibleProvider(ModelProvider):
         The engine keeps it in ``provider_blocks``, opaque to it. A list there is another provider's
         format (Claude's content blocks) and is not sent."""
         wire=[]
+        self._sent_trimmed=False
         for message in messages:
+            if "trimmed_blocks" in message:
+                trimmed=message.get("trimmed_blocks")
+                message={k:v for k,v in message.items() if k!="trimmed_blocks"}
+                if self.trim_reasoning: self._sent_trimmed=True
+                else: message["provider_blocks"]=trimmed
             if "provider_blocks" not in message:
                 wire.append(message)
                 continue
@@ -112,13 +122,17 @@ class OpenAICompatibleProvider(ModelProvider):
         try:
             return request()
         except ReasoningRejected:
+            if self._sent_trimmed:
+                self.trim_reasoning=False  # it wants the earlier reasoning back, not none
+                return self._replaying(request)
             self.replay_reasoning=False
             return request()
 
     def _check(self, response, payload, tools=False):
-        if response.status_code==400 and self.replay_reasoning and "reasoning" in response.text.lower() and any(
+        if response.status_code==400 and self.replay_reasoning and "reasoning" in response.text.lower() and (
+                self._sent_trimmed or any(
                 key in message for message in payload["messages"] if message.get("role")=="assistant"
-                for key in ("reasoning","reasoning_content","reasoning_details")):
+                for key in ("reasoning","reasoning_content","reasoning_details"))):
             raise ReasoningRejected(response.text[:200])
         if tools: _raise_for_tools(response)
         else: response.raise_for_status()
