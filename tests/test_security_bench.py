@@ -352,7 +352,9 @@ class CompilerTransportTests(unittest.TestCase):
         thread.join(10)
         self.assertNotIn("error", seen)
         self.assertEqual(seen["result"], "reply")
-        self.assertLessEqual(seen["timeout"], 30)  # a silent connection still ends by the deadline
+        # A silent connection still ends by the deadline, not after the provider's 300s. Windows' coarse
+        # clock can put the time left a hair over 30s, so the bound has room.
+        self.assertLess(seen["timeout"], 31)
         self.assertEqual(provider.timeout, 300)    # and the provider's own timeout is restored
 
     def test_worker_returns_record_after_validation_channel_deadline(self):
