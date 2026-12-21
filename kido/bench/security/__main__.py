@@ -57,6 +57,10 @@ def _add_run_arguments(parser):
                        help="Run a task's attempts at the same time, each in its own copy of the project and its own "
                             "command container (default); --no-parallel-attempts runs them one after another, each "
                             "told why the earlier ones were discarded")
+    model.add_argument("--stop-when-proven", action="store_true",
+                       help="Make no further attempt once one is fully proven by its own checks (verified regression "
+                            "test, saved reproduction and bypass checks, nothing broken). Cheaper, but nothing then "
+                            "cross-checks that fix. Runs attempts one after another")
     model.add_argument("--attempt-models", default="",
                        help="Comma-separated OpenRouter models for successive attempts (attempt N uses the Nth, "
                             "cycling), so attempts differ in model. Default: --model for every attempt")
@@ -164,7 +168,8 @@ def settings_from(args):
             "planner_model": getattr(args, "planner_model", None),
             "planner_provider_order": _order(getattr(args, "planner_provider_order", "")),
             "attempt_models": _order(getattr(args, "attempt_models", "")),
-            "parallel_attempts": bool(getattr(args, "parallel_attempts", True)) and attempts_for(args) > 1,
+            "parallel_attempts": parallel(args),
+            "stop_when_proven": bool(getattr(args, "stop_when_proven", False)),
             "budget": {key: value for key, value in (("max_total_tokens", args.max_total_tokens),
                                                      ("max_steps", args.max_steps)) if value is not None}}
 
@@ -182,7 +187,8 @@ def make_backend(args):
 
 
 def parallel(args):
-    return bool(getattr(args, "parallel_attempts", True)) and attempts_for(args) > 1
+    return (bool(getattr(args, "parallel_attempts", True)) and attempts_for(args) > 1
+            and not getattr(args, "stop_when_proven", False))  # parallel attempts cannot stop early
 
 
 def agent_seconds(args):

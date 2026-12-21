@@ -249,7 +249,8 @@ def solve(task, workspace, provider=None, settings=None, on_event=None, validate
                       task_type=task.get("task_type"), attempt_providers=attempt_providers,
                       planner_provider=planner_provider,
                       parallel_attempts=bool(settings.get("parallel_attempts")) and settings.get("attempts", 1) > 1,
-                      executor_factory=executor_factory, lessons=task.get("lessons"))
+                      executor_factory=executor_factory, lessons=task.get("lessons"),
+                      stop_when_proven=bool(settings.get("stop_when_proven")))
     if (deadline_event is not None and result.status == "cancelled"
             and (deadline_event.is_set() or time.monotonic() >= (settings.get("_worker_deadline") or float("inf")))):
         result.status = "budget_exhausted"

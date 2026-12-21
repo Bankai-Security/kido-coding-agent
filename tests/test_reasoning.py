@@ -300,3 +300,72 @@ class ReasoningConfigTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TrimReasoningTests(unittest.TestCase):
+    def history(self, reasoning):
+        return [{"role": "system", "content": "s"}, {"role": "user", "content": "task"},
+                {"role": "assistant", "content": "a1", "provider_blocks": {"reasoning_content": reasoning}},
+                {"role": "user", "content": "observation 1"},
+                {"role": "assistant", "content": "a2", "provider_blocks": [{"type": "thinking"}]},
+                {"role": "user", "content": "observation 2"},
+                {"role": "assistant", "content": "a3", "provider_blocks": {"reasoning_content": "current turn"}},
+                {"role": "tool", "content": "result"}]
+
+    def test_earlier_turns_lose_their_reasoning_in_one_batch(self):
+        from kido.agent.context import TRIMMED_KEY, trim_reasoning
+        small = self.history("short")
+        self.assertEqual(trim_reasoning(small, threshold=100), 0)  # not worth breaking the cache yet
+        self.assertIn("provider_blocks", small[2])
+        messages = self.history("r" * 150)
+        self.assertEqual(trim_reasoning(messages, threshold=100), 150)
+        self.assertEqual(messages[2][TRIMMED_KEY], {"reasoning_content": "r" * 150})
+        self.assertNotIn("provider_blocks", messages[2])
+        self.assertEqual(messages[4]["provider_blocks"], [{"type": "thinking"}])  # Claude's: its API drops them
+        self.assertEqual(messages[6]["provider_blocks"], {"reasoning_content": "current turn"})  # the live turn
+
+    def test_trimmed_reasoning_is_not_sent_unless_the_server_asks_for_it(self):
+        provider = OpenAICompatibleProvider("https://example.test/v1", "m")
+        history = [{"role": "user", "content": "x"},
+                   {"role": "assistant", "content": "{}", "trimmed_blocks": {"reasoning_content": "old"}},
+                   {"role": "user", "content": "y"}]
+        rejected = mock.Mock(status_code=400, text="Missing reasoning_content in assistant message")
+        ok = mock.Mock(status_code=200)
+        ok.json.return_value = {"choices": [{"finish_reason": "stop", "message": {"content": "done"}}]}
+        sent = []
+        def post(url, json, **kwargs):
+            sent.append(json["messages"][1])
+            return rejected if len(sent) == 1 else ok
+        with mock.patch("kido.providers.openai_compatible.httpx.post", post):
+            self.assertEqual(provider.chat(history), "done")
+            self.assertEqual(provider.chat(history), "done")
+        self.assertEqual(sent, [{"role": "assistant", "content": "{}"},
+                                {"role": "assistant", "content": "{}", "reasoning_content": "old"},
+                                {"role": "assistant", "content": "{}", "reasoning_content": "old"}])
+        self.assertFalse(provider.trim_reasoning)
+        self.assertTrue(provider.replay_reasoning)  # it wanted the reasoning back, not none
+
+    def test_the_engine_trims_for_a_provider_that_allows_it(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        (Path(temp.name) / "a.txt").write_text("alpha\n", encoding="utf-8")
+
+        class Reasoner:
+            model, temperature, trim_reasoning = "m", 0.1, True
+
+            def __init__(self):
+                self.requests, self.replies = [], iter([tool("read_file", path="a.txt", start=n) for n in (1, 2, 3)]
+                                                        + [final("NO_CHANGE: nothing to do")])
+
+            def chat(self, messages, structured=False):
+                self.requests.append([dict(m) for m in messages])
+                self.last_replay = {"reasoning_content": "x" * 20000}
+                return next(self.replies)
+
+        provider = Reasoner()
+        agent = KidoAgent(root=temp.name, provider=provider, tool_calling="json", lookup_client=False)
+        agent.run_structured("Check a.txt")
+        replayed = [sum("provider_blocks" in m for m in r) for r in provider.requests]
+        # 20k, then 40k characters of earlier reasoning: past the 30k threshold, so it is set aside at once.
+        self.assertEqual(replayed, [0, 1, 0, 1])
+        self.assertEqual(agent.usage["reasoning_trimmed_chars"], 40000)

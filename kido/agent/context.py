@@ -28,7 +28,9 @@ def estimate_tokens(text):
 # the history: the cap keeps a 100-step run's cost and token budget in proportion even on a 1M-token model.
 HISTORY_SHARE = 0.5
 HISTORY_MIN_CHARS = 8000
-HISTORY_MAX_CHARS = 240000
+# About 30k tokens. Most of a run's cost is the history resent on each step (cached, but still billed), and a
+# larger cap was almost never reached, so history only grew; elided observations can be recalled.
+HISTORY_MAX_CHARS = 120000
 
 
 def history_budget(context_tokens, fallback):
@@ -67,6 +69,40 @@ def messages_chars(messages):
         total += len(message.get("content") or "")
         for call in message.get("tool_calls") or []:
             total += len((call.get("function") or {}).get("arguments") or "")
+    return total
+
+
+# ------------------------------------------------------------------ replayed reasoning
+
+# Reasoning of replies before the latest user message, gathered before it is set aside in one batch.
+REASONING_TRIM_CHARS = 30000
+TRIMMED_KEY = "trimmed_blocks"
+
+
+def _reasoning_chars(blocks):
+    return sum(len(str(value or "")) for value in blocks.values()) if isinstance(blocks, dict) else 0
+
+
+def trim_reasoning(messages, threshold=REASONING_TRIM_CHARS):
+    """Stop sending the reasoning of replies from earlier turns; returns the characters set aside.
+
+    An OpenAI-compatible model's reasoning goes back with each reply (``provider_blocks``, a dict), and without
+    this the whole run's reasoning is resent on every step. Reasoning models need it back only within the
+    current turn, the replies after the latest user message (DeepSeek rejects a tool loop without it), so the
+    replies before that message can go without it. Rewriting an earlier message ends the prompt cache there, so
+    nothing moves until those replies carry ``threshold`` characters of reasoning, and then all of them move at
+    once. The reasoning is kept under ``TRIMMED_KEY``: a provider that refuses the trimmed history sends it again.
+    Claude's content blocks (a list) are left alone; that API drops earlier turns' thinking itself."""
+    last_user = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
+    earlier = [i for i in range(last_user) if messages[i].get("role") == "assistant"
+               and isinstance(messages[i].get("provider_blocks"), dict)]
+    total = sum(_reasoning_chars(messages[i]["provider_blocks"]) for i in earlier)
+    if total < threshold:
+        return 0
+    for i in earlier:
+        message = dict(messages[i])
+        message[TRIMMED_KEY] = message.pop("provider_blocks")
+        messages[i] = message
     return total
 
 
