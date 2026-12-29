@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased
+- `GET /v1/capabilities` reports the run options `kido serve` supports and whether its command sandbox is ready.
+- `kido serve` runs accept `task_type`, `lessons`, `attempts` (up to 3), `stop_when_proven`, `strong_model` and
+  `planner_model`, so service callers get the same agent as the benchmarks. `KIDO_STRONG_MODEL` and
+  `KIDO_PLANNER_MODEL` set the defaults. A run with several attempts is not checkpointed.
+- Fix: `kido serve` reported a run as finished just before it stored the result and removed the checkpoint.
+  The final status is now visible only after both.
 - Fix: Vul4J commands never ran. Modal starts a sandbox with the image's own command, and `maven:*` runs a
   bare `mvn`, which exits at once; every command container, dependency download and Java project check
   found its sandbox gone. Sandboxes now start with `sleep infinity`. A failed dependency download is no

@@ -4,12 +4,15 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 try:
     from starlette.testclient import TestClient
     from kido.server.app import create_app
-    from kido.server.runs import RunError, clone_repository, remove_tree
+    from kido.api import RunResult
+    from kido.server.runs import RunError, clone_repository, remove_tree, run_options
+    from kido.tools.executors import sandbox_status
 except ImportError:  # The server extra is optional.
     TestClient = None
 
@@ -86,6 +89,31 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.client.post("/v1/runs", json={}).status_code, 401)
         self.assertEqual(self.client.post("/v1/runs", json={}, headers={"Authorization": "Bearer wrong"}).status_code, 401)
 
+    def test_capabilities_report_options_and_the_sandbox(self):
+        self.assertEqual(self.client.get("/v1/capabilities").status_code, 401)
+        with mock.patch.dict(os.environ, {"KIDO_SANDBOX_IMAGE": ""}):
+            body = self.client.get("/v1/capabilities", headers=AUTH).json()
+        self.assertEqual(body["schema_version"], "1.0")
+        self.assertEqual(body["run_options"], {"task_types": ["bug_fix", "feature", "remediation", "security_fix"],
+                                               "max_attempts": 3, "max_lessons": 6, "stop_when_proven": True})
+        self.assertEqual(body["sandbox"], {"ready": False, "reason": "KIDO_SANDBOX_IMAGE is not set"})
+
+    def test_sandbox_is_ready_only_when_the_engine_answers(self):
+        environ = {"KIDO_SANDBOX_IMAGE": "node:22", "KIDO_SANDBOX_ENGINE": "docker"}
+        def answers(code):
+            return lambda args, **_: subprocess.CompletedProcess(args, code)
+        def missing(args, **_):
+            raise FileNotFoundError(args[0])
+        def hangs(args, **_):
+            raise subprocess.TimeoutExpired(args, 10)
+        self.assertEqual(sandbox_status(environ, answers(0)), {"ready": True, "reason": None})
+        for runner in (answers(1), missing, hangs):
+            self.assertEqual(sandbox_status(environ, runner),
+                             {"ready": False, "reason": "the container engine does not answer"})
+        with mock.patch("kido.tools.executors.detect_engine", return_value=None):
+            status = sandbox_status({"KIDO_SANDBOX_IMAGE": "node:22"}, answers(0))
+        self.assertEqual(status, {"ready": False, "reason": "docker or podman is not on PATH"})
+
     def test_rejects_non_https_without_local_mode(self):
         with self.assertRaises(RunError):
             clone_repository({"clone_url": str(self.origin), "sha": self.sha}, str(Path(self.temp.name) / "x"))
@@ -132,6 +160,59 @@ class ServerTests(unittest.TestCase):
         result = self.client.get(f"/v1/runs/{run_id}/result", headers=AUTH).json()["result"]
         self.assertEqual(result["status"], "escalated")
         self.assertEqual(result["escalation"]["path"], "Jenkinsfile")
+
+    def test_run_options_are_validated(self):
+        for body, field in (({"task_type": "nonsense"}, "task_type"), ({"lessons": "x"}, "lessons"),
+                            ({"attempts": 9}, "attempts"), ({"attempts": True}, "attempts"),
+                            ({"strong_model": ""}, "strong_model")):
+            payload = {"mode": "remediation", "repo": {"clone_url": str(self.origin), "sha": self.sha}, "goal": "g", **body}
+            response = self.client.post("/v1/runs", json=payload, headers=AUTH)
+            self.assertEqual(response.status_code, 400, body)
+            self.assertIn(field, response.json()["error"])
+
+    def test_run_options_defaults(self):
+        options = run_options({}, environ={"KIDO_STRONG_MODEL": " big ", "KIDO_PLANNER_MODEL": ""})
+        self.assertEqual(options, {"task_type": None, "lessons": None, "attempts": 1, "stop_when_proven": False,
+                                   "strong_model": "big", "planner_model": None})
+        options = run_options({"strong_model": "mine", "lessons": [{"a": 1}, 5, "x" * 5000, "note"] + ["n"] * 10},
+                              environ={"KIDO_STRONG_MODEL": "big"})
+        self.assertEqual(options["strong_model"], "mine")
+        self.assertEqual(options["lessons"], [{"a": 1}, "note", "n", "n", "n", "n"])
+
+    def test_run_options_reach_the_agent(self):
+        seen = {}
+
+        def fake_run_task(workspace, goal, **kwargs):
+            seen.update(kwargs)
+            return RunResult(status="no_change", summary="nothing", lesson={"version": 1})
+
+        self.scripts.extend([[], [], []])  # editor, strong and planner providers
+        with mock.patch("kido.server.runs.run_task", fake_run_task):
+            run_id = self.start(task_type="security_fix", lessons=[{"version": 1, "commands_that_worked": ["pytest"]}],
+                                strong_model="strong", planner_model="planner")
+            self.wait_for(run_id, lambda s: s["status"] == "completed")
+        self.assertEqual(seen["task_type"], "security_fix")
+        self.assertEqual(seen["lessons"][0]["commands_that_worked"], ["pytest"])
+        self.assertIsNotNone(seen["strong_provider"])
+        self.assertIsNotNone(seen["planner_provider"])
+        self.assertIsNotNone(seen["checkpoint"])
+        result = self.client.get(f"/v1/runs/{run_id}/result", headers=AUTH).json()["result"]
+        self.assertEqual(result["lesson"], {"version": 1})
+
+    def test_several_attempts_are_not_checkpointed(self):
+        seen = {}
+
+        def fake_run_task(workspace, goal, **kwargs):
+            seen.update(kwargs)
+            return RunResult(status="no_change", summary="nothing")
+
+        self.scripts.append([])
+        with mock.patch("kido.server.runs.run_task", fake_run_task):
+            run_id = self.start(attempts=2, stop_when_proven=True)
+            self.wait_for(run_id, lambda s: s["status"] == "completed")
+        self.assertEqual(seen["attempts"], 2)
+        self.assertTrue(seen["stop_when_proven"])
+        self.assertIsNone(seen["checkpoint"])
 
     def test_result_survives_restart(self):
         self.scripts.append([tool("edit_file", path="pom.xml", old_text="2.14.1", new_text="2.17.1"), final("Bumped")])
