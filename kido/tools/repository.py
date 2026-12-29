@@ -57,7 +57,51 @@ def language_of(file):
     if name in SPECIAL_FILES or name.startswith(("jenkinsfile.", "dockerfile.")):
         return SPECIAL_FILES.get(name) or SPECIAL_FILES[name.split(".", 1)[0]]
     return LANGUAGES.get(file.suffix.lower())
+def _analyze_python(text):
+    """Symbols with their enclosing class, imports, and identifier uses, from Python's own parser."""
+    symbols, imports, references = [], [], set()
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return symbols, imports, []
+    lines = text.splitlines()
+    stack = [(tree, None)]
+    while stack:
+        node, parent = stack.pop()
+        child_parent = parent
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            end = getattr(node, "end_lineno", node.lineno)
+            is_class = isinstance(node, ast.ClassDef)
+            symbols.append((node.name, "class" if is_class else "function", node.lineno, end,
+                            "\n".join(lines[node.lineno - 1:end]), parent))
+            if is_class:
+                child_parent = node.name
+        elif isinstance(node, ast.Import):
+            imports.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            imports.append(node.module or "")
+        elif isinstance(node, ast.Name) and len(node.id) > 1:
+            references.add((node.id, node.lineno))
+        elif isinstance(node, ast.Attribute) and len(node.attr) > 1:
+            references.add((node.attr, getattr(node, "end_lineno", node.lineno)))
+        stack.extend((child, child_parent) for child in reversed(list(ast.iter_child_nodes(node))))
+    symbols.sort(key=lambda symbol: symbol[2])
+    return symbols, imports, sorted(references, key=lambda item: (item[1], item[0]))
+
+
 CODE_EXTENSIONS = {k for k, v in LANGUAGES.items() if v not in {"Markdown", "JSON", "TOML", "YAML", "HTML", "CSS", "XML", "Properties", "Text"}}
+
+
+# Bumped when the tables change; an index from an older Kido is rebuilt (it is only a cache).
+SCHEMA_VERSION = 2
+
+
+def analyzer_of(path):
+    """Which analyzer handles a file, so a newly installed grammar re-analyzes files that did not change."""
+    from kido.tools import treesitter
+    if path.endswith(".py"):
+        return "ast"
+    return "tree-sitter" if treesitter.available(path) else "lines"
 
 
 class RepositoryIndex:
@@ -68,9 +112,17 @@ class RepositoryIndex:
         cache_key = hashlib.sha256(str(workspace.root).encode()).hexdigest()
         self.db_path = cache_root / f"{cache_key}.sqlite3"
         self.db = sqlite3.connect(self.db_path)
-        self.db.execute("CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, language TEXT, size INTEGER, hash TEXT, mtime REAL, content TEXT)")
-        self.db.execute("CREATE TABLE IF NOT EXISTS symbols(path TEXT, name TEXT, kind TEXT, start INTEGER, end INTEGER, source TEXT, PRIMARY KEY(path,name,kind,start))")
+        if self.db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+            for table in ("files", "symbols", "imports", "refs", "fts"):
+                self.db.execute(f"DROP TABLE IF EXISTS {table}")
+            self.db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        self.db.execute("CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, language TEXT, size INTEGER, hash TEXT, mtime REAL, content TEXT, analyzer TEXT)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS symbols(path TEXT, name TEXT, kind TEXT, start INTEGER, end INTEGER, source TEXT, parent TEXT, PRIMARY KEY(path,name,kind,start))")
         self.db.execute("CREATE TABLE IF NOT EXISTS imports(path TEXT, dependency TEXT)")
+        # Identifier uses (not declarations), from parsers that see them: find_references reads these.
+        self.db.execute("CREATE TABLE IF NOT EXISTS refs(path TEXT, name TEXT, line INTEGER)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS refs_name ON refs(name)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS symbols_name ON symbols(name)")
         try:
             self.db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(path UNINDEXED, content)")
             self.fts = True
@@ -92,37 +144,51 @@ class RepositoryIndex:
             try: content = file.read_text(encoding="utf-8")
             except (UnicodeError, OSError): continue
             digest = hashlib.sha256(content.encode()).hexdigest()
-            row = self.db.execute("SELECT size,mtime,hash FROM files WHERE path=?", (rel,)).fetchone()
-            if not force and row and row == (stat.st_size, stat.st_mtime, digest):
+            analyzer = analyzer_of(rel)
+            row = self.db.execute("SELECT size,mtime,hash,analyzer FROM files WHERE path=?", (rel,)).fetchone()
+            if not force and row and row == (stat.st_size, stat.st_mtime, digest, analyzer):
                 continue
-            symbols, imports = self._analyze(rel, content)
-            self.db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?)", (rel, language, stat.st_size, digest, stat.st_mtime, content))
-            self.db.execute("DELETE FROM symbols WHERE path=?", (rel,)); self.db.execute("DELETE FROM imports WHERE path=?", (rel,))
-            self.db.executemany("INSERT INTO symbols VALUES(?,?,?,?,?,?)", [(rel,*s) for s in symbols])
+            symbols, imports, references = self._analyze(rel, content)
+            self.db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?,?)", (rel, language, stat.st_size, digest, stat.st_mtime, content, analyzer))
+            for table in ("symbols", "imports", "refs"):
+                self.db.execute(f"DELETE FROM {table} WHERE path=?", (rel,))
+            self.db.executemany("INSERT OR IGNORE INTO symbols VALUES(?,?,?,?,?,?,?)", [(rel, *s) for s in symbols])
             self.db.executemany("INSERT INTO imports VALUES(?,?)", [(rel, x) for x in imports])
+            self.db.executemany("INSERT INTO refs VALUES(?,?,?)", [(rel, name, line) for name, line in references])
             if self.fts:
                 self.db.execute("DELETE FROM fts WHERE path=?", (rel,)); self.db.execute("INSERT INTO fts VALUES(?,?)", (rel, content))
             changed += 1
         existing = [r[0] for r in self.db.execute("SELECT path FROM files")]
         deleted = [p for p in existing if p not in seen]
         for p in deleted:
-            self.db.execute("DELETE FROM files WHERE path=?", (p,)); self.db.execute("DELETE FROM symbols WHERE path=?", (p,)); self.db.execute("DELETE FROM imports WHERE path=?", (p,))
+            for table in ("files", "symbols", "imports", "refs"):
+                self.db.execute(f"DELETE FROM {table} WHERE path=?", (p,))
             if self.fts: self.db.execute("DELETE FROM fts WHERE path=?", (p,))
         self.db.commit()
         return {"indexed": changed, "deleted": len(deleted), "seconds": round(time.perf_counter()-start, 4), "files": self.db.execute("SELECT count(*) FROM files").fetchone()[0]}
 
     def _analyze(self, path, text):
-        symbols=[]; imports=[]
+        """(symbols, imports, references). Symbols are (name, kind, start, end, source, parent); references
+        are (name, line) identifier uses, from Python's ast or tree-sitter only."""
         if path.endswith(".py"):
-            try: tree=ast.parse(text)
-            except SyntaxError: return symbols, imports
-            for node in ast.walk(tree):
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    end=getattr(node,"end_lineno",node.lineno)
-                    symbols.append((node.name,"class" if isinstance(node,ast.ClassDef) else "function",node.lineno,end,"\n".join(text.splitlines()[node.lineno-1:end])))
-                elif isinstance(node,ast.Import): imports.extend(a.name for a in node.names)
-                elif isinstance(node,ast.ImportFrom): imports.append(node.module or "")
-        elif "." + path.rsplit(".", 1)[-1].lower() in SYMBOL_TABLE:
+            return _analyze_python(text)
+        from kido.tools import treesitter
+        parsed = treesitter.analyze(path, text)
+        symbols, imports = RepositoryIndex._analyze_lines(path, text)
+        if parsed is None:
+            return [(*symbol, None) for symbol in symbols], imports, []
+        found = parsed["symbols"]
+        if parsed["has_error"] or not found:
+            # A file with parse errors (or a fragment, such as PHP without its opening tag) may hide
+            # declarations from the parser: keep what the line-based recognizer sees that it did not.
+            seen = {(name, start) for name, _, start, *_ in found}
+            found = found + [(*symbol, None) for symbol in symbols if (symbol[0], symbol[2]) not in seen]
+        return found, imports, parsed["references"]
+
+    @staticmethod
+    def _analyze_lines(path, text):
+        symbols=[]; imports=[]
+        if "." + path.rsplit(".", 1)[-1].lower() in SYMBOL_TABLE:
             import re
             patterns = SYMBOL_TABLE["." + path.rsplit(".", 1)[-1].lower()]
             for i, line in enumerate(text.splitlines(), 1):
@@ -209,9 +275,9 @@ class ContextManager:
 REPO_TOOL_SPECS={
     "get_repository_map":("Bounded overview of the indexed repository: languages, directories, configuration, tests, entry points, classes.",{"path":{"type":"string"}}),
     "search_repository":("Ranked full-text search of the index; returns short excerpts per file.",{"query":{"type":"string"}}),
-    "find_symbol":("Find classes, functions and methods whose name contains the text.",{"name":{"type":"string"}}),
-    "get_symbol_definition":("Source of the first symbol with this exact name (Python: full body; other languages: declaration line).",{"name":{"type":"string"}}),
-    "find_references":("Files that mention a name, with excerpts.",{"name":{"type":"string"}}),
+    "find_symbol":("Find classes, functions and methods whose name contains the text; exact matches first, with the enclosing class.",{"name":{"type":"string"}}),
+    "get_symbol_definition":("Full source of the symbol with this exact name (Class.method to pick one); other definitions with the same name are listed.",{"name":{"type":"string"}}),
+    "find_references":("Lines that use a name (calls, types, fields), grouped by file; falls back to text search where the language has no parser.",{"name":{"type":"string"}}),
     "get_dependencies":("Imports declared by one file.",{"path":{"type":"string"}}),
     "get_file_context":("Line-numbered slice of an indexed file (default 80 lines from start).",{"path":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"}}),
 }
@@ -226,17 +292,60 @@ class RepoTool(BaseTool):
         name=self.name
         if name=="get_repository_map": return self.index.map(kwargs.get("path"))
         if name=="search_repository": return self.index.search(kwargs.get("query",""))
-        if name=="find_symbol": return [dict(path=p,name=n,kind=k,line=a) for p,n,k,a,b in self.index.db.execute("SELECT path,name,kind,start,end FROM symbols WHERE name LIKE ? LIMIT 40",('%'+kwargs.get('name','')+'%',))]
-        if name=="get_symbol_definition":
-            row=self.index.db.execute("SELECT path,name,kind,start,end,source FROM symbols WHERE name=? LIMIT 1",(kwargs.get("name"),)).fetchone()
-            return dict(zip(("path","name","kind","start","end","source"),row)) if row else None
-        if name=="find_references": return self.index.search(kwargs.get("name",""),20)
+        if name=="find_symbol":
+            text=kwargs.get('name','')
+            rows=self.index.db.execute("SELECT path,name,kind,start,end,parent FROM symbols WHERE name LIKE ? "
+                                       "ORDER BY name<>?, length(name), path, start LIMIT 40",('%'+text+'%',text))
+            return [dict(path=p,name=n,kind=k,line=a,end=b,**({"parent":parent} if parent else {})) for p,n,k,a,b,parent in rows]
+        if name=="get_symbol_definition": return self._definition(kwargs.get("name") or "")
+        if name=="find_references": return self._references(kwargs.get("name") or "")
         if name=="get_dependencies": return [r[0] for r in self.index.db.execute("SELECT dependency FROM imports WHERE path=?",(kwargs.get("path",""),))]
         if name=="get_file_context":
             row=self.index.db.execute("SELECT content FROM files WHERE path=?",(kwargs.get("path",""),)).fetchone()
             if not row:return {"error":"File is not indexed"}
             content=row[0].splitlines(); start=max(1,int(kwargs.get("start") or 1)); end=min(len(content),int(kwargs.get("end") or start+80))
             return {"path":kwargs['path'],"lines":[f"{i}: {content[i-1]}" for i in range(start,end+1)],"truncated":end<len(content)}
+
+
+    def _definition(self, wanted):
+        parent, _, symbol = wanted.rpartition(".") if "." in wanted and not wanted.startswith(".") else ("", "", wanted)
+        query = "SELECT path,name,kind,start,end,source,parent FROM symbols WHERE name=?" + (" AND parent=?" if parent else "")
+        rows = self.index.db.execute(query + " ORDER BY kind='class' DESC, path, start", (symbol, parent) if parent else (symbol,)).fetchall()
+        if not rows and parent:  # a module path or a qualified name the index does not split: try the bare name
+            rows = self.index.db.execute("SELECT path,name,kind,start,end,source,parent FROM symbols WHERE name=? "
+                                         "ORDER BY path, start", (symbol,)).fetchall()
+        if not rows:
+            return None
+        path, found, kind, start, end, source, owner = rows[0]
+        result = {"path": path, "name": found, "kind": kind, "start": start, "end": end, "source": source}
+        if owner:
+            result["parent"] = owner
+        if len(rows) > 1:
+            result["also_defined"] = [f"{p}:{a}" + (f" ({o})" if o else "") for p, _, _, a, _, _, o in rows[1:12]]
+        return result
+
+    def _references(self, wanted, limit=60):
+        symbol = wanted.rpartition(".")[2] or wanted
+        rows = self.index.db.execute("SELECT path,line FROM refs WHERE name=? ORDER BY path,line LIMIT ?",
+                                     (symbol, limit + 1)).fetchall()
+        if not rows:
+            return self.index.search(wanted, 20)
+        contents, grouped = {}, {}
+        for path, line in rows[:limit]:
+            if path not in contents:
+                row = self.index.db.execute("SELECT content FROM files WHERE path=?", (path,)).fetchone()
+                contents[path] = row[0].splitlines() if row else []
+            text = contents[path][line - 1].strip() if 0 < line <= len(contents[path]) else ""
+            grouped.setdefault(path, []).append(f"{line}: {text[:160]}")
+        total = self.index.db.execute("SELECT count(*) FROM refs WHERE name=?", (symbol,)).fetchone()[0]
+        definitions = [f"{p}:{a}" for p, a in self.index.db.execute(
+            "SELECT path,start FROM symbols WHERE name=? ORDER BY path,start LIMIT 10", (symbol,))]
+        result = {"name": symbol, "uses": total, "files": grouped}
+        if definitions:
+            result["defined_at"] = definitions
+        if total > limit:
+            result["note"] = f"Showing {limit} of {total} uses; search within one file for the rest"
+        return result
 
 
 class GitTool(BaseTool):

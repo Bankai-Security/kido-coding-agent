@@ -192,6 +192,37 @@ class ProjectToolTests(RepoFixture):
         self.assertIn("FROM maven:3.9.9-eclipse-temurin-17", brief)
         self.assertIn("Java", brief)
 
+    def test_advisory_localization_and_compacted_search_findings(self):
+        from kido.agent.context import summarize_call
+        (self.workspace.root / "parser.py").write_text("def parse_header(value):\n    return value\n")
+        index = RepositoryIndex(self.workspace)
+        try:
+            index.index()
+            brief = build_repo_brief(self.workspace, index, "Fix the vulnerability",
+                                     "Malformed input in parse_header")
+        finally:
+            index.close()
+        self.assertIn("parser.py:1 parse_header (matches parse_header)", brief)
+        summary = summarize_call("search_code", {"query": "header"}, {"success": True, "result": [
+            {"file": "parser.py", "line": 1, "content": "def parse_header(value):"}]})
+        self.assertIn("parser.py:1 def parse_header", summary)
+
+    def test_source_lines_and_usages_compete_with_many_declarations(self):
+        from kido.agent.context import source_locations
+        root = self.workspace.root
+        (root / "helpers.py").write_text("".join(f"def header_{i}(): pass\n" for i in range(9)))
+        (root / "reader.py").write_text("def read():\n    return decode('header charset strict')\n")
+        index = RepositoryIndex(self.workspace)
+        try:
+            index.index()
+            index.db.execute("INSERT INTO refs(path,name,line) VALUES(?,?,?)", ("reader.py", "decode", 2))
+            result = source_locations(index, "decode header charset strict")
+        finally:
+            index.close()
+        self.assertTrue(any("reader.py:2" in row and "uses decode" in row for row in result), result)
+        self.assertTrue(any("helpers.py:" in row for row in result), result)
+        self.assertEqual(sum("reader.py:2" in row for row in result), 1)
+
     def test_index_covers_jvm_and_build_files(self):
         index = RepositoryIndex(self.workspace)
         try:

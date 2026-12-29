@@ -77,6 +77,28 @@ class RunTaskTests(unittest.TestCase):
         self.assertIn("<evidence>", prompt)
         self.assertIn("CVE-2021-44228", prompt)
 
+    def test_compile_diagnostic_drives_one_correction(self):
+        checks = iter([{"status": "failed", "diagnostics": "User.java:12: missing method"},
+                       {"status": "passed"}])
+        result, provider = self.run_script([
+            tool("edit_file", path="pom.xml", old_text="2.14.1", new_text="2.16.0"), final(),
+            tool("edit_file", path="pom.xml", old_text="2.16.0", new_text="2.17.1"), final(),
+        ], validate=lambda _: next(checks))
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.validation["status"], "passed")
+        self.assertIn("User.java:12", provider.requests[2][-1]["content"])
+
+    def test_budget_restores_compiled_candidate_after_review_revision(self):
+        result, _ = self.run_script([
+            tool("edit_file", path="pom.xml", old_text="2.14.1", new_text="2.17.1"), final(),
+            json.dumps({"verdict": "revise", "issues": ["Inspect compatibility"]}),
+            tool("edit_file", path="pom.xml", old_text="2.17.1", new_text="2.18.0"),
+        ], validate=lambda _: {"status": "passed"}, self_review=True, budget={"max_steps": 3})
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.validation["status"], "passed")
+        self.assertIn("2.17.1", (self.root / "pom.xml").read_text())
+        self.assertIn("restored checked candidate", result.summary)
+
     def test_no_change_when_agent_edits_nothing(self):
         result, _ = self.run_script([final("Nothing to do"), final("NO_CHANGE: the build failure is a Jenkins agent problem")])
         self.assertEqual(result.status, "no_change")

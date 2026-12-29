@@ -4,12 +4,14 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 try:
     from starlette.testclient import TestClient
     from kido.server.app import create_app
-    from kido.server.runs import RunError, clone_repository, remove_tree
+    from kido.api import RunResult
+    from kido.server.runs import RunError, clone_repository, remove_tree, run_options
 except ImportError:  # The server extra is optional.
     TestClient = None
 
@@ -132,6 +134,59 @@ class ServerTests(unittest.TestCase):
         result = self.client.get(f"/v1/runs/{run_id}/result", headers=AUTH).json()["result"]
         self.assertEqual(result["status"], "escalated")
         self.assertEqual(result["escalation"]["path"], "Jenkinsfile")
+
+    def test_run_options_are_validated(self):
+        for body, field in (({"task_type": "nonsense"}, "task_type"), ({"lessons": "x"}, "lessons"),
+                            ({"attempts": 9}, "attempts"), ({"attempts": True}, "attempts"),
+                            ({"strong_model": ""}, "strong_model")):
+            payload = {"mode": "remediation", "repo": {"clone_url": str(self.origin), "sha": self.sha}, "goal": "g", **body}
+            response = self.client.post("/v1/runs", json=payload, headers=AUTH)
+            self.assertEqual(response.status_code, 400, body)
+            self.assertIn(field, response.json()["error"])
+
+    def test_run_options_defaults(self):
+        options = run_options({}, environ={"KIDO_STRONG_MODEL": " big ", "KIDO_PLANNER_MODEL": ""})
+        self.assertEqual(options, {"task_type": None, "lessons": None, "attempts": 1, "stop_when_proven": False,
+                                   "strong_model": "big", "planner_model": None})
+        options = run_options({"strong_model": "mine", "lessons": [{"a": 1}, 5, "x" * 5000, "note"] + ["n"] * 10},
+                              environ={"KIDO_STRONG_MODEL": "big"})
+        self.assertEqual(options["strong_model"], "mine")
+        self.assertEqual(options["lessons"], [{"a": 1}, "note", "n", "n", "n", "n"])
+
+    def test_run_options_reach_the_agent(self):
+        seen = {}
+
+        def fake_run_task(workspace, goal, **kwargs):
+            seen.update(kwargs)
+            return RunResult(status="no_change", summary="nothing", lesson={"version": 1})
+
+        self.scripts.extend([[], [], []])  # editor, strong and planner providers
+        with mock.patch("kido.server.runs.run_task", fake_run_task):
+            run_id = self.start(task_type="security_fix", lessons=[{"version": 1, "commands_that_worked": ["pytest"]}],
+                                strong_model="strong", planner_model="planner")
+            self.wait_for(run_id, lambda s: s["status"] == "completed")
+        self.assertEqual(seen["task_type"], "security_fix")
+        self.assertEqual(seen["lessons"][0]["commands_that_worked"], ["pytest"])
+        self.assertIsNotNone(seen["strong_provider"])
+        self.assertIsNotNone(seen["planner_provider"])
+        self.assertIsNotNone(seen["checkpoint"])
+        result = self.client.get(f"/v1/runs/{run_id}/result", headers=AUTH).json()["result"]
+        self.assertEqual(result["lesson"], {"version": 1})
+
+    def test_several_attempts_are_not_checkpointed(self):
+        seen = {}
+
+        def fake_run_task(workspace, goal, **kwargs):
+            seen.update(kwargs)
+            return RunResult(status="no_change", summary="nothing")
+
+        self.scripts.append([])
+        with mock.patch("kido.server.runs.run_task", fake_run_task):
+            run_id = self.start(attempts=2, stop_when_proven=True)
+            self.wait_for(run_id, lambda s: s["status"] == "completed")
+        self.assertEqual(seen["attempts"], 2)
+        self.assertTrue(seen["stop_when_proven"])
+        self.assertIsNone(seen["checkpoint"])
 
     def test_result_survives_restart(self):
         self.scripts.append([tool("edit_file", path="pom.xml", old_text="2.14.1", new_text="2.17.1"), final("Bumped")])

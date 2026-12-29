@@ -33,6 +33,8 @@ from pathlib import Path
 
 SCENARIO_ROOT = Path(__file__).parent / "scenarios"
 FILE_CHECKS = {"contains", "absent", "unchanged"}
+# Each run's changes are kept in the report, so a failed check can be traced to what was edited.
+MAX_REPORT_DIFF = 20000
 
 
 class Scenario:
@@ -158,7 +160,20 @@ def run_scenario(scenario, provider=None, model=None, live_lookups=False, self_r
             "prompt_tokens": result.usage.get("prompt_tokens", 0),
             "completion_tokens": result.usage.get("completion_tokens", 0),
             "tokens_estimated": result.usage.get("estimated", False),
-            "review": (result.review or {}).get("verdict"), "summary": (result.summary or "")[:300]}
+            "model_calls": result.usage.get("model_calls", 0),
+            "cut_off_replies": result.usage.get("cut_off_replies", 0),
+            "retries": result.usage.get("retries", 0),
+            "review": (result.review or {}).get("verdict"),
+            "review_issues": (result.review or {}).get("issues") or [],
+            "summary": result.summary or "",
+            "changes": [{"path": c["path"], "op": c["op"], "diff": _cap(c.get("diff") or "")}
+                        for c in result.changed_files],
+            "escalation": ({"path": result.escalation.get("path"), "reason": result.escalation.get("reason")}
+                           if result.escalation else None)}
+
+
+def _cap(text, limit=MAX_REPORT_DIFF):
+    return text if len(text) <= limit else text[:limit] + f"\n… [{len(text) - limit} more chars]"
 
 
 def run_bench(scenarios, repeat=1, provider_factory=None, model=None, live_lookups=False, self_review=True,
@@ -172,7 +187,9 @@ def run_bench(scenarios, repeat=1, provider_factory=None, model=None, live_looku
             except Exception as error:  # One broken run must not hide the rest.
                 outcome = {"scenario": scenario.name, "passed": False, "status": "error", "checks": [],
                            "steps": 0, "seconds": 0, "prompt_tokens": 0, "completion_tokens": 0,
-                           "review": None, "summary": f"{type(error).__name__}: {error}"[:300]}
+                           "model_calls": 0, "cut_off_replies": 0, "retries": 0,
+                           "review": None, "review_issues": [], "summary": f"{type(error).__name__}: {error}",
+                           "changes": [], "escalation": None}
             outcome["attempt"] = attempt + 1
             runs.append(outcome)
             if on_result:
@@ -180,33 +197,62 @@ def run_bench(scenarios, repeat=1, provider_factory=None, model=None, live_looku
     return {"runs": runs, "aggregate": aggregate(runs)}
 
 
+def is_error(run):
+    """A run the provider or harness broke (rate limit, quota, network): no measure of the agent."""
+    return run["status"] == "error"
+
+
 def aggregate(runs):
+    """Scores count only runs that were attempted; errored runs are reported beside them, not as failures.
+    ``pass_rate_all`` is the strict rate over every run, errors included."""
     if not runs:
         return {}
-    tokens = [r["prompt_tokens"] + r["completion_tokens"] for r in runs]
+    scored = [r for r in runs if not is_error(r)]
+    passed = sum(r["passed"] for r in scored)
     per_scenario = {}
     for run in runs:
-        per_scenario.setdefault(run["scenario"], []).append(run["passed"])
-    return {"runs": len(runs), "passed": sum(r["passed"] for r in runs),
-            "pass_rate": round(sum(r["passed"] for r in runs) / len(runs), 3),
-            "median_tokens": int(statistics.median(tokens)), "median_steps": statistics.median(r["steps"] for r in runs),
-            "median_seconds": round(statistics.median(r["seconds"] for r in runs), 2),
-            "by_scenario": {name: f"{sum(v)}/{len(v)}" for name, v in per_scenario.items()}}
+        entry = per_scenario.setdefault(run["scenario"], {"passed": 0, "scored": 0, "errors": 0})
+        if is_error(run):
+            entry["errors"] += 1
+        else:
+            entry["scored"] += 1
+            entry["passed"] += run["passed"]
+
+    def median(values, default=0):
+        values = list(values)
+        return statistics.median(values) if values else default
+
+    return {"runs": len(runs), "attempted": len(scored), "errors": len(runs) - len(scored), "passed": passed,
+            "pass_rate": round(passed / len(scored), 3) if scored else 0.0,
+            "pass_rate_all": round(passed / len(runs), 3),
+            "median_tokens": int(median(r["prompt_tokens"] + r["completion_tokens"] for r in scored)),
+            "median_steps": median(r["steps"] for r in scored),
+            "median_seconds": round(median(r["seconds"] for r in scored), 2),
+            "by_scenario": {name: f"{v['passed']}/{v['scored']}" + (f" ({v['errors']} errored)" if v["errors"] else "")
+                            for name, v in per_scenario.items()}}
+
+
+def result_label(run):
+    return "ERROR" if is_error(run) else "PASS" if run["passed"] else "FAIL"
 
 
 def format_report(report):
     lines = [f"{'scenario':<28} {'try':>3} {'result':<6} {'status':<15} {'steps':>5} {'tokens':>8} {'secs':>6}"]
     for run in report["runs"]:
-        lines.append(f"{run['scenario']:<28} {run['attempt']:>3} {'PASS' if run['passed'] else 'FAIL':<6} "
+        lines.append(f"{run['scenario']:<28} {run['attempt']:>3} {result_label(run):<6} "
                      f"{run['status']:<15} {run['steps']:>5} {run['prompt_tokens'] + run['completion_tokens']:>8} "
                      f"{run['seconds']:>6}")
+        if is_error(run):
+            lines.append(f"    ! {run['summary'][:300]}")
+            continue
         for check in run["checks"]:
             if not check["passed"]:
                 lines.append(f"    x {check['check']}")
     agg = report["aggregate"]
     if agg:
         lines.append("")
-        lines.append(f"pass rate {agg['passed']}/{agg['runs']} ({agg['pass_rate']:.0%}), median tokens "
+        errored = f"; {agg['errors']} errored and not scored" if agg.get("errors") else ""
+        lines.append(f"pass rate {agg['passed']}/{agg['attempted']} ({agg['pass_rate']:.0%}){errored}; median tokens "
                      f"{agg['median_tokens']}, median steps {agg['median_steps']}, median {agg['median_seconds']}s")
     return "\n".join(lines)
 
@@ -235,7 +281,8 @@ def main(argv=None):
         return 1 if problems else 0
 
     def progress(run):
-        print(f"{run['scenario']} #{run['attempt']}: {'PASS' if run['passed'] else 'FAIL'} ({run['status']})", flush=True)
+        detail = run["summary"][:200] if is_error(run) else run["status"]
+        print(f"{run['scenario']} #{run['attempt']}: {result_label(run)} ({detail})", flush=True)
 
     report = run_bench(scenarios, repeat=max(1, args.repeat), model=args.model, live_lookups=args.live_lookups,
                        self_review=not args.no_review, tool_calling=args.tool_calling, on_result=progress)
@@ -243,7 +290,7 @@ def main(argv=None):
     print(format_report(report))
     if args.json_path:
         Path(args.json_path).write_text(json.dumps(report, indent=2), encoding="utf-8")
-    return 0 if report["aggregate"].get("pass_rate") == 1 else 1
+    return 0 if report["aggregate"].get("pass_rate") == 1 and not report["aggregate"].get("errors") else 1
 
 
 if __name__ == "__main__":
