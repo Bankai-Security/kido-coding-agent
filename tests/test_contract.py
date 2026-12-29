@@ -12,6 +12,10 @@ from pathlib import Path
 import test_server
 from test_server import AUTH, TestClient, final, tool
 
+if TestClient is not None:
+    from kido.api import STATUSES, resolve_policy
+    from kido.server.runs import TERMINAL, Run
+
 CONTRACT = json.loads((Path(__file__).parent / "contracts" / "kido-v1.schema.json").read_text(encoding="utf-8"))
 TYPES = {"object": dict, "array": list, "string": str, "boolean": bool, "null": type(None)}
 KNOWN = {"$schema", "type", "properties", "required", "additionalProperties", "propertyNames", "items", "enum", "const",
@@ -53,6 +57,7 @@ class ContractTests(unittest.TestCase):
     setUp = test_server.ServerTests.setUp
     tearDown = test_server.ServerTests.tearDown
     start = test_server.ServerTests.start
+    wait_for = test_server.ServerTests.wait_for
 
     def result_of(self, script, **options):
         self.scripts.append(script)
@@ -62,6 +67,7 @@ class ContractTests(unittest.TestCase):
         while (response := self.client.get(f"/v1/runs/{run_id}/result", headers=AUTH)).status_code == 202 and time.time() < deadline:
             time.sleep(0.05)
         self.assertEqual(response.status_code, 200, response.text)
+        self.assert_follows("run_finished", response.json())
         return response.json()
 
     def assert_follows(self, name, value):
@@ -97,19 +103,49 @@ class ContractTests(unittest.TestCase):
         # Bankai refuses a change whose before_sha is not the file's blob in the pinned commit.
         self.assertEqual(changed["before_sha"], test_server.git(self.origin, "hash-object", "--no-filters", "pom.xml"))
 
+    def test_every_way_a_run_ends_is_in_the_contract(self):
+        self.assertEqual(STATUSES, set(CONTRACT["result"]["properties"]["status"]["enum"]))
+        self.assertEqual(TERMINAL, set(CONTRACT["run_finished"]["properties"]["status"]["enum"]))
+
+    def test_a_run_that_cannot_fetch_its_commit_says_why(self):
+        body = self.result_of([], repo={"clone_url": str(self.origin), "sha": "f" * 40, "token": "secret-token"})
+        self.assertEqual((body["status"], body["head_sha"], body["result"]["status"]), ("failed", None, "error"))
+        self.assert_follows("result", body["result"])
+        self.assertIn("git fetch failed", body["result"]["summary"])
+        self.assertNotIn("secret-token", json.dumps(body))
+
+    def test_an_interrupted_run_is_resumed_as_bankai_does(self):
+        self.scripts.append([final("Nothing to do")] * 6)
+        manager = self.app.state.manager
+        run = Run("remediation", resolve_policy({"mode": "remediation"}), None, {})
+        run.spec = {"id": run.id, "mode": "remediation", "goal": "Fix log4j", "repo": {"clone_url": str(self.origin), "sha": self.sha}}
+        run.head_sha = self.sha
+        manager.runs[run.id] = run
+        manager._interrupt(run, "restarted")
+        pending = self.client.get(f"/v1/runs/{run.id}/result", headers=AUTH)
+        self.assertEqual((pending.status_code, pending.json()), (202, {"status": "interrupted"}))
+        self.assert_follows("run_pending", pending.json())
+        request = {"repo": {"token": "t"}}
+        self.assert_follows("resume_request", request)
+        resumed = self.client.post(f"/v1/runs/{run.id}/resume", json=request, headers=AUTH)
+        self.assertEqual(resumed.status_code, 202, resumed.text)
+        self.assert_follows("run_started", resumed.json())
+        self.wait_for(run.id, lambda summary: summary["status"] == "completed")
+        again = self.client.post(f"/v1/runs/{run.id}/resume", json=request, headers=AUTH)
+        self.assertEqual(again.status_code, 409)
+        self.assert_follows("error", again.json())
+
     def test_a_run_without_changes(self):
         body = self.result_of([final("Nothing to do")] * 6)
         self.assert_follows("result", body["result"])
         self.assertEqual(body["result"]["changed_files"], [])
 
     def test_answers_bankai_decides_on(self):
-        self.assertEqual(self.client.get("/v1/capabilities").status_code, 401)
-        unknown = self.client.get(f"/v1/runs/{'0' * 32}/result", headers=AUTH)
-        self.assertEqual(unknown.status_code, 404)
-        self.assertIsInstance(unknown.json()["error"], str)
-        refused = self.client.post("/v1/runs", json={"mode": "remediation"}, headers=AUTH)
-        self.assertEqual(refused.status_code, 400)
-        self.assertIsInstance(refused.json()["error"], str)
+        for expected, response in ((401, self.client.get("/v1/capabilities")),
+                                   (404, self.client.get(f"/v1/runs/{'0' * 32}/result", headers=AUTH)),
+                                   (400, self.client.post("/v1/runs", json={"mode": "remediation"}, headers=AUTH))):
+            self.assertEqual(response.status_code, expected)
+            self.assert_follows("error", response.json())
 
     def test_the_check_notices_a_broken_result(self):
         self.assertTrue(problems(CONTRACT["result"], {"status": "completed"}))
