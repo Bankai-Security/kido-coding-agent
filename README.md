@@ -595,6 +595,7 @@ Every endpoint except health requires `Authorization: Bearer <token>`.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/v1/health` | Liveness |
+| `GET` | `/v1/capabilities` | `{schema_version, run_options: {task_types, max_attempts, max_lessons, stop_when_proven}, sandbox: {ready, reason}}`. Without a ready sandbox, runs cannot execute tests, so they prove nothing. Versions without this route ignore the run options |
 | `POST` | `/v1/runs` | Start a run: `{mode, repo: {clone_url, ref, sha, token}, goal, evidence, policy, budget, model, self_review, reviewer_model, task_type, lessons, attempts, stop_when_proven, strong_model, planner_model}` (see below) |
 | `GET` | `/v1/runs/{id}` | Status and pending approvals |
 | `GET` | `/v1/runs/{id}/events` | Server-sent events. Resume with `after` or `Last-Event-ID` |

@@ -21,6 +21,7 @@ from kido.tools.commands import GUIDANCE, HOST_GUIDANCE, command_script, truncat
 
 SOURCE = "/kido-src"
 START_TIMEOUT = 900  # pulling an image can take a while
+ENGINE_CHECK_TIMEOUT = 10
 
 
 def detect_engine():
@@ -190,6 +191,25 @@ def executor_from_env(root, environ=None):
                              network=environ.get("KIDO_SANDBOX_NETWORK") == "1",
                              cpus=environ.get("KIDO_SANDBOX_CPUS") or None,
                              memory=environ.get("KIDO_SANDBOX_MEMORY") or None)
+
+
+def sandbox_status(environ=None, runner=subprocess.run):
+    """Whether this service can run commands: ``{"ready": bool, "reason": why not, or None}``.
+
+    Ready means an image is configured and its engine answers. The image itself is pulled by the first command,
+    and with ``devcontainer`` a repository that names no image still gets no commands."""
+    environ = os.environ if environ is None else environ
+    if not environ.get("KIDO_SANDBOX_IMAGE", "").strip():
+        return {"ready": False, "reason": "KIDO_SANDBOX_IMAGE is not set"}
+    engine = environ.get("KIDO_SANDBOX_ENGINE") or detect_engine()
+    if not engine:
+        return {"ready": False, "reason": "docker or podman is not on PATH"}
+    try:
+        # `info` needs the daemon, not only the command-line client.
+        answered = runner([engine, "info"], capture_output=True, timeout=ENGINE_CHECK_TIMEOUT).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        answered = False
+    return {"ready": answered, "reason": None if answered else "the container engine does not answer"}
 
 
 def _default_shell():

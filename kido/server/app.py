@@ -17,7 +17,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
 
 from kido.configuration import build_provider, check_service_config, load_config
-from kido.server.runs import RunError, RunManager, TERMINAL
+from kido.server.runs import RunError, RunManager, TERMINAL, capabilities
 
 MAX_BODY_BYTES = 2_000_000
 KEEPALIVE_SECONDS = 15
@@ -92,6 +92,10 @@ def create_app(token, provider_factory=None, **manager_options):
     async def health(request):
         return JSONResponse({"ok": True, "active_runs": manager.active_count()})
 
+    async def get_capabilities(request):
+        # Asking the container engine can block for seconds.
+        return JSONResponse(await asyncio.to_thread(capabilities))
+
     async def create_run(request):
         run = manager.start(await read_json(request))
         return JSONResponse(run.summary(), status_code=202)
@@ -158,6 +162,7 @@ def create_app(token, provider_factory=None, **manager_options):
 
     routes = [
         Route("/v1/health", health),
+        Route("/v1/capabilities", guarded(get_capabilities)),
         Route("/v1/runs", guarded(create_run), methods=["POST"]),
         Route("/v1/runs/{run_id}", guarded(get_run)),
         Route("/v1/runs/{run_id}/result", guarded(get_result)),

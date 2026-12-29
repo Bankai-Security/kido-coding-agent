@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `GET /v1/capabilities` reports the run options `kido serve` supports and whether its command sandbox is ready.
 - `kido serve` runs accept `task_type`, `lessons`, `attempts` (up to 3), `stop_when_proven`, `strong_model` and
   `planner_model`, so service callers get the same agent as the benchmarks. `KIDO_STRONG_MODEL` and
   `KIDO_PLANNER_MODEL` set the defaults. A run with several attempts is not checkpointed.
