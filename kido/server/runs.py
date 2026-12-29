@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 
 from kido import telemetry
 from kido.api import KidoSession, RunResult, resolve_policy, run_task
+from kido.tools.executors import sandbox_status
 
 TERMINAL = {"completed", "failed", "cancelled"}
 # Waiting to be resumed after a restart: not running, so it does not count against max_active.
@@ -73,6 +74,15 @@ def run_options(body, environ=None):
         models[key] = value or (environ.get(variable) or "").strip() or None
     return {"task_type": task_type, "lessons": lessons, "attempts": attempts,
             "stop_when_proven": body.get("stop_when_proven") is True, **models}
+
+
+def capabilities():
+    """What this service supports, so a caller can refuse a run it could not honor instead of losing options.
+
+    Callers reject an unknown major ``schema_version``; new fields only raise the minor one."""
+    return {"schema_version": "1.0", "sandbox": sandbox_status(),
+            "run_options": {"task_types": sorted(TASK_TYPES), "max_attempts": MAX_ATTEMPTS,
+                            "max_lessons": MAX_LESSONS, "stop_when_proven": True}}
 
 
 class RunError(Exception):

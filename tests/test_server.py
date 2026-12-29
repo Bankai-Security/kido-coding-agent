@@ -12,6 +12,7 @@ try:
     from kido.server.app import create_app
     from kido.api import RunResult
     from kido.server.runs import RunError, clone_repository, remove_tree, run_options
+    from kido.tools.executors import sandbox_status
 except ImportError:  # The server extra is optional.
     TestClient = None
 
@@ -87,6 +88,31 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.client.get("/v1/health").status_code, 200)
         self.assertEqual(self.client.post("/v1/runs", json={}).status_code, 401)
         self.assertEqual(self.client.post("/v1/runs", json={}, headers={"Authorization": "Bearer wrong"}).status_code, 401)
+
+    def test_capabilities_report_options_and_the_sandbox(self):
+        self.assertEqual(self.client.get("/v1/capabilities").status_code, 401)
+        with mock.patch.dict(os.environ, {"KIDO_SANDBOX_IMAGE": ""}):
+            body = self.client.get("/v1/capabilities", headers=AUTH).json()
+        self.assertEqual(body["schema_version"], "1.0")
+        self.assertEqual(body["run_options"], {"task_types": ["bug_fix", "feature", "remediation", "security_fix"],
+                                               "max_attempts": 3, "max_lessons": 6, "stop_when_proven": True})
+        self.assertEqual(body["sandbox"], {"ready": False, "reason": "KIDO_SANDBOX_IMAGE is not set"})
+
+    def test_sandbox_is_ready_only_when_the_engine_answers(self):
+        environ = {"KIDO_SANDBOX_IMAGE": "node:22", "KIDO_SANDBOX_ENGINE": "docker"}
+        def answers(code):
+            return lambda args, **_: subprocess.CompletedProcess(args, code)
+        def missing(args, **_):
+            raise FileNotFoundError(args[0])
+        def hangs(args, **_):
+            raise subprocess.TimeoutExpired(args, 10)
+        self.assertEqual(sandbox_status(environ, answers(0)), {"ready": True, "reason": None})
+        for runner in (answers(1), missing, hangs):
+            self.assertEqual(sandbox_status(environ, runner),
+                             {"ready": False, "reason": "the container engine does not answer"})
+        with mock.patch("kido.tools.executors.detect_engine", return_value=None):
+            status = sandbox_status({"KIDO_SANDBOX_IMAGE": "node:22"}, answers(0))
+        self.assertEqual(status, {"ready": False, "reason": "docker or podman is not on PATH"})
 
     def test_rejects_non_https_without_local_mode(self):
         with self.assertRaises(RunError):
