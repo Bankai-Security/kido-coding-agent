@@ -295,12 +295,12 @@ class RunManager:
         except OSError:
             pass
 
-    def _store(self, run):
+    def _store(self, run, status):
         # Results survive a restart so the caller can still collect them; live runs cannot.
         try:
             temporary = self._result_path(run.id) + ".tmp"
             with open(temporary, "w", encoding="utf-8") as stream:
-                json.dump(run.summary(), stream)
+                json.dump({**run.summary(), "status": status}, stream)
             os.replace(temporary, self._result_path(run.id))
         except OSError:
             pass
@@ -411,13 +411,14 @@ class RunManager:
 
     def _finish(self, run, result):
         run.result = result
-        # Remove the clone before the final status is visible, so callers never see a
-        # finished run with a leftover workspace. The stored summary needs the final status.
+        # The final status becomes visible last, so callers never see a finished run whose clone or
+        # checkpoint is still there, or whose result a restart would lose.
+        status = ("cancelled" if result.status == "cancelled" else
+                  "failed" if result.status == "error" else "completed")
         self._cleanup(run)
-        run.set_status("cancelled" if result.status == "cancelled" else
-                       "failed" if result.status == "error" else "completed")
-        self._store(run)
+        self._store(run, status)
         self._drop_checkpoint(run.id)
+        run.set_status(status)
         run.emit("done", result.to_dict())
         usage = result.usage or {}
         cost = f" cost=${usage['cost_usd']:.4f}" if usage.get("cost_usd") is not None else ""

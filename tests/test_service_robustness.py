@@ -14,7 +14,7 @@ from unittest import mock
 from kido.api import run_task
 from kido.cost import prices_from, run_cost
 from kido.providers.openai_compatible import _usage
-from kido.server.runs import INTERRUPTED, TERMINAL, RunManager, remove_tree
+from kido.server.runs import INTERRUPTED, TERMINAL, Run, RunManager, remove_tree
 
 GOAL = "Upgrade log4j-core to 2.17.1"
 EDIT = json.dumps({"action": "tool", "tool": "edit_file", "arguments": {
@@ -161,6 +161,24 @@ class RestartTests(Workspace):
         self.assertIn("resumed", [e["event"] for e in run.events])
         self.assertFalse(Path(second._checkpoint_path(run_id)).exists())
         self.assertTrue(Path(second._result_path(run_id)).exists())
+
+    def test_the_final_status_is_visible_only_after_the_result_is_stored(self):
+        manager = self.manager("results", [[EDIT, FINAL]])
+        seen = []
+        original = Run.set_status
+
+        def record(run, status):
+            if status in TERMINAL:
+                stored = Path(manager._result_path(run.id))
+                seen.append((status, json.loads(stored.read_text(encoding="utf-8"))["status"] if stored.exists() else None,
+                             Path(manager._checkpoint_path(run.id)).exists()))
+            original(run, status)
+
+        with mock.patch.object(Run, "set_status", record):
+            run = manager.start(self.body())
+            run.thread.join(20)
+        self.assertEqual(run.status, "completed", run.result)
+        self.assertEqual(seen, [("completed", "completed", False)])
 
     def test_a_run_that_cannot_be_cloned_waits_for_resume(self):
         run_id, saved, _ = self.interrupted_checkpoint()
