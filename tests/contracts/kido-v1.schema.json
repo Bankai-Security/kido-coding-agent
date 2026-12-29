@@ -1,0 +1,696 @@
+{
+  "version": "1.0",
+  "run_request": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "mode": {
+        "type": "string",
+        "const": "remediation"
+      },
+      "repo": {
+        "type": "object",
+        "properties": {
+          "clone_url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "sha": {
+            "type": "string",
+            "minLength": 1
+          },
+          "token": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "clone_url",
+          "sha",
+          "token"
+        ]
+      },
+      "goal": {
+        "type": "string",
+        "minLength": 1
+      },
+      "evidence": {
+        "type": "string"
+      },
+      "budget": {
+        "type": "object",
+        "properties": {
+          "max_steps": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "max_total_tokens": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          }
+        }
+      },
+      "model": {
+        "type": "string"
+      },
+      "self_review": {
+        "type": "boolean"
+      },
+      "task_type": {
+        "type": "string",
+        "enum": [
+          "remediation",
+          "security_fix",
+          "bug_fix",
+          "feature"
+        ]
+      },
+      "lessons": {
+        "maxItems": 6,
+        "type": "array",
+        "items": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {}
+        }
+      },
+      "attempts": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+      },
+      "stop_when_proven": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "mode",
+      "repo",
+      "goal",
+      "self_review"
+    ]
+  },
+  "capabilities": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "schema_version": {
+        "type": "string",
+        "pattern": "^\\d+\\.\\d+$"
+      },
+      "run_options": {
+        "type": "object",
+        "properties": {
+          "task_types": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "max_attempts": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "max_lessons": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "stop_when_proven": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "task_types",
+          "max_attempts",
+          "max_lessons",
+          "stop_when_proven"
+        ]
+      },
+      "sandbox": {
+        "type": "object",
+        "properties": {
+          "ready": {
+            "type": "boolean"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "ready"
+        ]
+      }
+    },
+    "required": [
+      "schema_version",
+      "run_options",
+      "sandbox"
+    ]
+  },
+  "result": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "status": {
+        "type": "string",
+        "enum": [
+          "completed",
+          "no_change",
+          "escalated",
+          "guard_rejected",
+          "gave_up",
+          "budget_exhausted",
+          "cancelled",
+          "error"
+        ]
+      },
+      "summary": {
+        "type": "string"
+      },
+      "changed_files": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "create",
+                "modify",
+                "delete"
+              ]
+            },
+            "diff": {
+              "type": "string"
+            },
+            "content": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "before_sha": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "path",
+            "op",
+            "diff",
+            "content",
+            "before_sha"
+          ]
+        }
+      },
+      "steps": {
+        "type": "number"
+      },
+      "escalation": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "pipeline_file"
+              },
+              "path": {
+                "type": "string"
+              },
+              "proposed_content": {
+                "type": "string"
+              },
+              "current_content": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "path",
+              "proposed_content",
+              "current_content",
+              "reason"
+            ]
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "violations": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "usage": {
+        "type": "object",
+        "propertyNames": {
+          "type": "string"
+        },
+        "additionalProperties": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "checks": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "ok": {
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "hard": {
+              "type": "boolean"
+            },
+            "errors": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "line": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "message": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "message"
+                ]
+              }
+            }
+          },
+          "required": [
+            "path",
+            "ok",
+            "kind",
+            "hard",
+            "errors"
+          ]
+        }
+      },
+      "review": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "verdict": {
+                "type": "string",
+                "enum": [
+                  "approve",
+                  "revise",
+                  "unavailable"
+                ]
+              },
+              "issues": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "revisions": {
+                "type": "number"
+              },
+              "error": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "verdict"
+            ]
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "pr_description": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "regression_test": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "verified": {
+                "type": "boolean"
+              },
+              "command": {
+                "type": "string"
+              },
+              "tests": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "exit_with_fix": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "exit_without_fix": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "test_comparison": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "new_failures": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "already_failing": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "command": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "reproduction_checks": {
+        "anyOf": [
+          {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string"
+                },
+                "command": {
+                  "type": "string"
+                },
+                "verified": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "build_check": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "broken",
+                  "unavailable"
+                ]
+              },
+              "checks": {
+                "type": "array",
+                "items": {}
+              }
+            }
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "variants": {
+        "anyOf": [
+          {
+            "type": "array",
+            "items": {}
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "attempts": {
+        "anyOf": [
+          {
+            "type": "array",
+            "items": {}
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "chosen_attempt": {
+        "anyOf": [
+          {
+            "type": "number"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "shrunk": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "removed": {
+                "type": "array",
+                "items": {}
+              }
+            },
+            "additionalProperties": {}
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "lesson": {
+        "anyOf": [
+          {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "required": [
+      "status",
+      "summary",
+      "changed_files",
+      "steps",
+      "escalation",
+      "violations",
+      "usage",
+      "checks",
+      "review",
+      "pr_description"
+    ]
+  },
+  "run_started": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "id": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{32}$"
+      },
+      "status": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "id",
+      "status"
+    ]
+  },
+  "run_pending": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "status": {
+        "type": "string",
+        "enum": [
+          "starting",
+          "running",
+          "interrupted"
+        ]
+      }
+    },
+    "required": [
+      "status"
+    ]
+  },
+  "run_finished": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "status": {
+        "type": "string",
+        "enum": [
+          "completed",
+          "failed",
+          "cancelled"
+        ]
+      },
+      "head_sha": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "required": [
+      "status",
+      "head_sha"
+    ]
+  },
+  "resume_request": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "object",
+        "properties": {
+          "token": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "token"
+        ]
+      }
+    },
+    "required": [
+      "repo"
+    ]
+  },
+  "error": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "error": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "error"
+    ]
+  }
+}

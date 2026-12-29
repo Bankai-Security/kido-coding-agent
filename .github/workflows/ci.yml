@@ -20,3 +20,14 @@ jobs:
       - run: python -m unittest discover -s tests
       - run: kido --help
       - run: python -m pip wheel . --no-deps --wheel-dir dist
+
+  image:
+    # The image Railway builds, checked the way Railway checks it.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t kido .
+      - run: >
+          docker run -d --name kido -p 8080:8080 -e PORT=8080 -e KIDO_SERVICE_TOKEN=made-up-service-token
+          -e KIDO_PROVIDER=openrouter -e KIDO_MODEL=made-up/model -e KIDO_API_KEY=made-up kido
+      - run: curl --fail --silent --show-error --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:8080/v1/health || { docker logs kido; exit 1; }
